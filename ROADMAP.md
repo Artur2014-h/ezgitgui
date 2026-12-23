@@ -1,0 +1,78 @@
+# ezgitgui — Roadmap
+
+> Отметка `[x]` ставится только по проверенному результату. Черновые файлы Stage 1 не считаются завершёнными пунктами. Все 12 этапов и их состав сохраняются.
+
+| Этап | Название | Статус |
+|---|---|---|
+| Stage 0 | Product Architecture | Completed |
+| Stage 1 | Foundation | Completed (Stage 1 scope) — Backend Foundation, IPC/events/diagnostics and React frontend completed; subsequent progress tracked under their stages |
+| Stage 2 | Git Core | Planned |
+| Stage 3 | Repository Manager | Planned |
+| Stage 4 | Changes and Diff | 4.0 Architecture Freeze, 4.1 Domain, 4.2 Git Infrastructure Foundations, 4.3 Git Status & Diff Parsing, 4.4 Git Changes Integration, 4.5 Operation Management, IPC & Error Mapping, 4.6 React Frontend Changes UI, 4.7 Git Changes Frontend Performance Optimization (authorized frontend-only scope), 4.7.1 Tauri Event Integration Fix, 4.7.2 Independent Scrolling for Changes Panels and 4.8 Integration, Quality & Security Hardening completed; Git write operations (staging/unstage/discard/commit) and Stage 5+ pending |
+| Stage 5 | Commit Graph | Planned |
+| Stage 6 | Advanced Git Operations | Planned |
+| Stage 7 | Remote Operations | Planned |
+| Stage 8 | Advanced Tools | Planned |
+| Stage 9 | GitHub Authentication and API | Planned |
+| Stage 10 | GitHub Workspace | Planned |
+| Stage 11 | Analytics and Polish | Planned |
+| Stage 12 | Testing, Security and Release | Planned |
+
+## Stage 1 — Foundation
+
+- [ ] Документация Stage 0 и ADR в репозитории *(Documentation reconciliation — completed; final consistency audit passed (2026-12-22); файлы ADR и `docs/adr/` отсутствуют — требуется отдельное разрешение)*
+- [ ] Инициализация Tauri 2 + React + TypeScript + Vite
+- [ ] Rust backend: errors, logging, SQLite actor + migrations
+- [ ] IPC foundation (`app_get_info`, `settings_get`, `settings_update`)
+- [ ] App shell (Sidebar, Topbar, Content, StatusBar)
+- [ ] Design system foundation (tokens, themes, primitives)
+- [ ] i18n (en/ru), Simple/Advanced Mode, Settings page
+- [ ] Тесты Rust + frontend, проверки fmt/clippy/tsc/eslint/build
+
+## Stage 2 — Git Core
+
+- [ ] Git executable detection
+- [ ] GitAdapter (интерфейсы по областям ответственности) + CliGitEngine
+- [ ] Repository discovery, status, init, clone
+- [ ] Git error handling, integration tests
+
+## Stage 3 — Repository Manager
+
+- [ ] Repository list, add, clone, recent, favorites, details, switching
+
+## Stage 4 — Changes and Diff
+
+- [ ] Working tree, staged/unstaged, Diff Viewer, file/hunk staging, discard, commit
+  - Stage 4.6 completed: frontend review UI (repository path input, ChangesPage/ChangesFileList, Unified/Side-by-side DiffViewer, staged/unstaged/untracked viewing, i18n/styles/tests). Stage 4.7 authorized frontend-only performance optimization completed: stale operation cancellation, StrictMode/focus/visibility/event-order fixes, memoized and virtualized ChangesFileList. Stage 4.7.1 Tauri event integration fix completed: canonical event names `settings-updated`/`git-operation-updated`, cancellation race hardening, repository path/`.git` file worktree verification. Stage 4.7.2 independent scrolling completed: fixed-height Changes layout with separate scroll containers for file list and diff viewer. Stage 4.8 Integration, Quality & Security Hardening completed: diagnostics sanitizers (Authorization/Cookie/assignments/paths), operation lifecycle cleanup ordering, ARIA table semantics, heights pruning, runner timeout budget, benign cancellation logging, documentation sync and real Tauri dev WebView runtime smoke. Git write-операции (file/hunk staging, unstage, discard, commit) остаются не реализованными; Stage 5+ не начат.
+
+## Stage 5 — Commit Graph
+
+- [ ] History, interactive graph, branches/tags/HEAD, filters, search, virtualization
+
+## Stage 6 — Advanced Git Operations
+
+- [ ] Branches, merge, rebase, cherry-pick, revert, reset, conflicts, stash, tags, reflog, bisect
+
+## Stage 7 — Remote Operations
+
+- [ ] Remotes, fetch, pull, push, upstream, ahead/behind, auth errors
+
+## Stage 8 — Advanced Tools
+
+- [ ] Integrated Terminal (ConPTY), worktrees, submodules, hotkeys, performance
+
+## Stage 9 — GitHub Authentication and API
+
+- [ ] GitHub App Device Flow, credential storage, API client, rate limits, repositories, Dashboard
+
+## Stage 10 — GitHub Workspace
+
+- [ ] Pull Requests, Reviews, Issues, Comments, Actions, Notifications, Releases, Search
+
+## Stage 11 — Analytics and Polish
+
+- [ ] Repository analytics, themes, localization, accessibility, UX polish
+
+## Stage 12 — Testing, Security and Release
+
+- [ ] Full testing, security audit, performance, Windows 10/11, CI/CD, installer, docs, release

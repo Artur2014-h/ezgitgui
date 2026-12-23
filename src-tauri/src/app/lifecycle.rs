@@ -1,0 +1,332 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use tauri::RunEvent;
+
+use crate::app::operation_events::TauriOperationEventSink;
+use crate::app::state::AppState;
+use crate::application::app_info::AppInfo;
+use crate::application::changes::ChangesService;
+use crate::application::diagnostics::sanitize_message;
+use crate::application::git_ports::GitChangesPort;
+use crate::application::operations::{OperationRegistry, OperationShutdownReport};
+use crate::application::settings::SettingsService;
+use crate::infrastructure::database::SqliteSettingsRepository;
+use crate::infrastructure::database::{self, Database, ShutdownReport, StartupError};
+use crate::infrastructure::database::{CleanupErrors, DbError};
+use crate::infrastructure::filesystem::paths::AppPaths;
+use crate::infrastructure::git::CliGitChangesAdapter;
+
+fn report_early_failure(
+    logs_dir: Option<&Path>,
+    code: &'static str,
+    message: &str,
+    cleanup: &[String],
+) {
+    let safe_message = sanitize_message(message);
+    let safe_cleanup: Vec<String> = cleanup.iter().map(|item| sanitize_message(item)).collect();
+    let _ =
+        crate::logging::early::report_startup_failure(logs_dir, code, &safe_message, &safe_cleanup);
+}
+
+pub fn run_inner() -> u8 {
+    let paths = match AppPaths::resolve() {
+        Ok(paths) => paths,
+        Err(error) => {
+            report_early_failure(None, "STARTUP_PATHS_FAILED", &error.to_string(), &[]);
+            return 1;
+        }
+    };
+    if let Err(error) = paths.ensure_runtime_dirs() {
+        report_early_failure(
+            Some(paths.logs_dir()),
+            "STARTUP_RUNTIME_DIRS_FAILED",
+            &error.to_string(),
+            &[],
+        );
+        return 1;
+    }
+
+    let logging = crate::logging::init(paths.logs_dir());
+    if let Some(error) = logging.file_sink_error.as_deref() {
+        report_early_failure(Some(paths.logs_dir()), "STARTUP_LOGGING_FAILED", error, &[]);
+    }
+    let _logging_guard = logging.guard;
+    tracing::info!(
+        component = "app",
+        operation = "startup",
+        version = env!("CARGO_PKG_VERSION"),
+        root = %paths.root().display(),
+        "EasyGit starting"
+    );
+
+    // S1: SQLite startup happens before Tauri Builder/App creation.
+    let database = match database::open(&paths) {
+        Ok(database) => database,
+        Err(error) => {
+            log_startup_failure(&error, paths.logs_dir());
+            return 1;
+        }
+    };
+    let lifecycle_db = database.clone();
+    let repository = Arc::new(SqliteSettingsRepository::new(database));
+    let settings = SettingsService::new(repository);
+    let changes_port: Arc<dyn GitChangesPort> = Arc::new(CliGitChangesAdapter::new());
+    let changes = ChangesService::new(changes_port);
+    let operation_events = Arc::new(TauriOperationEventSink::new());
+    let operations = Arc::new(OperationRegistry::new(changes, operation_events.clone()));
+    let lifecycle_operations = Arc::clone(&operations);
+    let app_state = AppState::new(
+        AppInfo::current(
+            paths.data_dir().display().to_string(),
+            lifecycle_db.schema_version(),
+        ),
+        settings,
+        crate::application::diagnostics::DiagnosticService::new(),
+        operations,
+    );
+
+    let setup_events = Arc::clone(&operation_events);
+    let builder = tauri::Builder::default()
+        .setup(move |app| {
+            setup_events.attach(app.handle().clone());
+            Ok(())
+        })
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            crate::commands::app_info::app_get_info,
+            crate::commands::settings::settings_get,
+            crate::commands::settings::settings_update,
+            crate::commands::diagnostics::report_frontend_diagnostic,
+            crate::commands::changes::git_start_status,
+            crate::commands::changes::git_start_file_diff,
+            crate::commands::changes::git_get_operation,
+            crate::commands::changes::git_cancel_operation
+        ]);
+
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(
+                component = "app",
+                operation = "startup",
+                error = %error,
+                "failed to build Tauri application"
+            );
+            let operations_report = shutdown_operations(&lifecycle_operations);
+            log_operation_shutdown(&operations_report);
+            report_early_failure(
+                Some(paths.logs_dir()),
+                "TAURI_BUILD_FAILED",
+                &error.to_string(),
+                &[],
+            );
+            if let Err(shutdown_error) = shutdown_database(&lifecycle_db) {
+                tracing::error!(
+                    component = "app",
+                    operation = "shutdown",
+                    error = %shutdown_error,
+                    "database shutdown failed after Tauri build failure"
+                );
+            }
+            return 1;
+        }
+    };
+
+    app.run(move |_app_handle, event| {
+        if let RunEvent::Exit = event {
+            tracing::info!(
+                component = "app",
+                operation = "exit",
+                "application event loop exiting"
+            );
+        }
+    });
+
+    let operations_report = shutdown_operations(&lifecycle_operations);
+    let operations_complete = log_operation_shutdown(&operations_report);
+
+    match shutdown_database(&lifecycle_db) {
+        Ok(report) => {
+            log_shutdown_report(&report);
+            if operations_complete {
+                0
+            } else {
+                1
+            }
+        }
+        Err(error) => {
+            log_shutdown_error(&error);
+            1
+        }
+    }
+}
+
+fn shutdown_operations(registry: &Arc<OperationRegistry>) -> OperationShutdownReport {
+    tauri::async_runtime::block_on(registry.shutdown())
+}
+
+fn log_operation_shutdown(report: &OperationShutdownReport) -> bool {
+    tracing::info!(
+        component = "app",
+        operation = "shutdown.git",
+        state = ?report.state(),
+        active_at_start = report.active_at_start(),
+        pending_operations = report.pending_operations(),
+        cleanup_failures = report.cleanup_failures().len(),
+        "git operation shutdown completed"
+    );
+    for failure in report.cleanup_failures() {
+        tracing::warn!(
+            component = "app",
+            operation = "shutdown.git",
+            cleanup_kind = ?failure.kind(),
+            cleanup = %failure.reason(),
+            "git operation shutdown cleanup diagnostic"
+        );
+    }
+    if !report.is_complete() {
+        tracing::error!(
+            component = "app",
+            operation = "shutdown.git",
+            pending_operations = report.pending_operations(),
+            "git operation shutdown is unconfirmed"
+        );
+        crate::logging::diagnostics::critical(&format!(
+            "EasyGit: git operation shutdown unconfirmed ({} pending)",
+            report.pending_operations()
+        ));
+    }
+    report.is_complete()
+}
+
+fn shutdown_database(
+    database: &Database,
+) -> Result<ShutdownReport, crate::infrastructure::database::ShutdownError> {
+    tauri::async_runtime::block_on(database.shutdown())
+}
+
+fn log_shutdown_report(report: &ShutdownReport) {
+    tracing::info!(
+        component = "app",
+        operation = "shutdown",
+        state = ?report.state,
+        checkpoint = ?report.checkpoint,
+        connection_close = ?report.connection_close,
+        worker_join = ?report.worker_join,
+        "database shutdown completed"
+    );
+}
+
+fn log_shutdown_error(error: &crate::infrastructure::database::ShutdownError) {
+    tracing::error!(
+        component = "app",
+        operation = "shutdown",
+        kind = ?error.kind,
+        state = ?error.report.state,
+        error = %error,
+        "database shutdown did not complete successfully"
+    );
+    crate::logging::diagnostics::critical(&format!("EasyGit: database shutdown failed: {error}"));
+}
+
+fn log_startup_failure(error: &StartupError, logs_dir: &Path) {
+    let cleanup = startup_cleanup_entries(error);
+    tracing::error!(
+        component = "app",
+        operation = "startup",
+        error = %error.primary,
+        "database startup failed"
+    );
+    for item in &cleanup {
+        tracing::error!(
+            component = "app",
+            operation = "startup",
+            cleanup = %item,
+            "database startup cleanup diagnostic"
+        );
+    }
+    report_early_failure(
+        Some(logs_dir),
+        "DB_STARTUP_FAILED",
+        &error.primary.to_string(),
+        &cleanup,
+    );
+}
+
+fn startup_cleanup_entries(error: &StartupError) -> Vec<String> {
+    let mut entries = Vec::new();
+    append_cleanup_entries(&mut entries, &error.cleanup);
+    if let DbError::BackupFailed {
+        cleanup_failures, ..
+    } = error.primary.as_ref()
+    {
+        for failure in cleanup_failures {
+            entries.push(format!("backup cleanup: {failure}"));
+        }
+    }
+    entries
+}
+
+fn append_cleanup_entries(entries: &mut Vec<String>, cleanup: &CleanupErrors) {
+    if let Some(value) = cleanup.connection_close.as_deref() {
+        entries.push(format!("connection_close: {value}"));
+    }
+    if let Some(value) = cleanup.worker_join.as_deref() {
+        entries.push(format!("worker_join: {value}"));
+    }
+    if let Some(value) = cleanup.worker_panic.as_deref() {
+        entries.push(format!("worker_panic: {value}"));
+    }
+    for value in &cleanup.other {
+        entries.push(format!("other: {value}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::database::CleanupErrors;
+
+    #[test]
+    fn startup_cleanup_entries_include_other_and_backup_cleanup() {
+        let error = StartupError {
+            primary: Box::new(DbError::BackupFailed {
+                message: "primary backup failure".to_owned(),
+                cleanup_failures: vec!["temp remove failed".to_owned()],
+            }),
+            cleanup: CleanupErrors {
+                connection_close: Some("close failed".to_owned()),
+                worker_join: Some("join failed".to_owned()),
+                worker_panic: Some("panic failure".to_owned()),
+                other: vec!["other failure".to_owned()],
+            },
+        };
+        let entries = startup_cleanup_entries(&error);
+        assert!(entries.iter().any(|item| item.contains("close failed")));
+        assert!(entries.iter().any(|item| item.contains("join failed")));
+        assert!(entries.iter().any(|item| item.contains("panic failure")));
+        assert!(entries.iter().any(|item| item.contains("other failure")));
+        assert!(entries
+            .iter()
+            .any(|item| item.contains("temp remove failed")));
+    }
+
+    #[test]
+    fn early_failure_messages_are_sanitized() {
+        let safe = sanitize_message(
+            "failed token: secret-token C:\\Users\\Alice\\private\\db.sqlite Authorization: Bearer abc123",
+        );
+        assert!(!safe.contains("secret-token"));
+        assert!(!safe.contains("abc123"));
+        assert!(!safe.contains("Alice"));
+        let line = crate::logging::early::format_early_entry(
+            "TEST",
+            &safe,
+            &[sanitize_message("cleanup Bearer xyz123")],
+        );
+        assert!(!line.contains("xyz123"));
+        assert!(line.contains("[REDACTED]"));
+        assert!(line.contains("[path]"));
+    }
+}

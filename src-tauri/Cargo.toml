@@ -1,0 +1,49 @@
+[package]
+name = "easygit"
+default-run = "easygit"
+version = "0.1.0"
+description = "EasyGit — Powerful Git. Simple Experience."
+authors = ["EasyGit"]
+edition = "2021"
+rust-version = "1.92"
+
+[lib]
+name = "easygit_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tauri = { version = "2", features = [] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ts-rs = "12"
+windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_Diagnostics_Debug"] }
+
+[features]
+test-support = []
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "single_instance_test_helper"
+path = "tests/support/single_instance_helper.rs"
+required-features = ["test-support"]
+
+[[bin]]
+name = "git_runner_test_helper"
+path = "tests/support/git_runner_helper.rs"
+required-features = ["test-support"]
+
+[profile.release]
+# Worker/Observer panic containment relies on unwind semantics.
+panic = "unwind"

@@ -1,0 +1,399 @@
+import type { AppError } from './generated/AppError';
+import type { AppMode } from './generated/AppMode';
+import type { CancelOperationRequest } from './generated/CancelOperationRequest';
+import type { CancelOperationResponse } from './generated/CancelOperationResponse';
+import type { ChangedFileDto } from './generated/ChangedFileDto';
+import type { ChangeStatusDto } from './generated/ChangeStatusDto';
+import type { DiagnosticLevel } from './generated/DiagnosticLevel';
+import type { DiffHunkDto } from './generated/DiffHunkDto';
+import type { DiffLineDto } from './generated/DiffLineDto';
+import type { DiffLineKindDto } from './generated/DiffLineKindDto';
+import type { DiffScopeDto } from './generated/DiffScopeDto';
+import type { DiffStatsDto } from './generated/DiffStatsDto';
+import type { ErrorCategory } from './generated/ErrorCategory';
+import type { FrontendDiagnosticComponent } from './generated/FrontendDiagnosticComponent';
+import type { GetAppInfoResponse } from './generated/GetAppInfoResponse';
+import type { GetOperationRequest } from './generated/GetOperationRequest';
+import type { GetOperationResponse } from './generated/GetOperationResponse';
+import type { GetSettingsResponse } from './generated/GetSettingsResponse';
+import type { GitFileDiffDto } from './generated/GitFileDiffDto';
+import type { GitOperationUpdatedEvent } from './generated/GitOperationUpdatedEvent';
+import type { GitStatusDto } from './generated/GitStatusDto';
+import type { Locale } from './generated/Locale';
+import type { OperationIdDto } from './generated/OperationIdDto';
+import type { OperationStatusDto } from './generated/OperationStatusDto';
+import type { ReportFrontendDiagnosticRequest } from './generated/ReportFrontendDiagnosticRequest';
+import type { ReportFrontendDiagnosticResponse } from './generated/ReportFrontendDiagnosticResponse';
+import type { SettingsDto } from './generated/SettingsDto';
+import type { SettingsUpdatedEvent } from './generated/SettingsUpdatedEvent';
+import type { StartGitFileDiffRequest } from './generated/StartGitFileDiffRequest';
+import type { StartGitOperationResponse } from './generated/StartGitOperationResponse';
+import type { StartGitStatusRequest } from './generated/StartGitStatusRequest';
+import type { ThemePreference } from './generated/ThemePreference';
+import type { UpdateSettingsRequest } from './generated/UpdateSettingsRequest';
+import type { UpdateSettingsResponse } from './generated/UpdateSettingsResponse';
+
+export type {
+  AppError,
+  AppMode,
+  CancelOperationRequest,
+  CancelOperationResponse,
+  ChangedFileDto,
+  ChangeStatusDto,
+  DiagnosticLevel,
+  DiffHunkDto,
+  DiffLineDto,
+  DiffLineKindDto,
+  DiffScopeDto,
+  DiffStatsDto,
+  ErrorCategory,
+  FrontendDiagnosticComponent,
+  GetAppInfoResponse,
+  GetOperationRequest,
+  GetOperationResponse,
+  GetSettingsResponse,
+  GitFileDiffDto,
+  GitOperationUpdatedEvent,
+  GitStatusDto,
+  Locale,
+  OperationIdDto,
+  OperationStatusDto,
+  ReportFrontendDiagnosticRequest,
+  ReportFrontendDiagnosticResponse,
+  SettingsDto,
+  SettingsUpdatedEvent,
+  StartGitFileDiffRequest,
+  StartGitOperationResponse,
+  StartGitStatusRequest,
+  ThemePreference,
+  UpdateSettingsRequest,
+  UpdateSettingsResponse,
+};
+
+export const LOCALES: readonly Locale[] = ['en', 'ru'];
+export const THEME_PREFERENCES: readonly ThemePreference[] = [
+  'system',
+  'light',
+  'dark',
+];
+export const APP_MODES: readonly AppMode[] = ['simple', 'advanced'];
+export const DIAGNOSTIC_LEVELS: readonly DiagnosticLevel[] = [
+  'error',
+  'warn',
+  'info',
+  'debug',
+  'trace',
+];
+export const FRONTEND_DIAGNOSTIC_COMPONENTS: readonly FrontendDiagnosticComponent[] =
+  ['app-bootstrap', 'app-shell', 'settings', 'ipc', 'store', 'events'];
+export const ERROR_CATEGORIES: readonly ErrorCategory[] = [
+  'Validation',
+  'NotFound',
+  'Conflict',
+  'Database',
+  'Permission',
+  'Io',
+  'Internal',
+  'Unavailable',
+];
+export const OPERATION_STATUSES: readonly OperationStatusDto[] = [
+  'running',
+  'cancelling',
+  'succeeded',
+  'failed',
+  'cancelled',
+];
+export const DIFF_SCOPES: readonly DiffScopeDto[] = [
+  'staged',
+  'unstaged',
+  'untracked',
+];
+export const CHANGE_STATUSES: readonly ChangeStatusDto[] = [
+  'none',
+  'modified',
+  'added',
+  'deleted',
+  'renamed',
+  'copied',
+  'typeChanged',
+  'unmerged',
+  'untracked',
+];
+export const DIFF_LINE_KINDS: readonly DiffLineKindDto[] = [
+  'context',
+  'addition',
+  'deletion',
+];
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isOneOf<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+): value is T {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  for (const item of allowed) {
+    if (item === value) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isLocale(value: unknown): value is Locale {
+  return isOneOf(value, LOCALES);
+}
+
+export function isThemePreference(value: unknown): value is ThemePreference {
+  return isOneOf(value, THEME_PREFERENCES);
+}
+
+export function isAppMode(value: unknown): value is AppMode {
+  return isOneOf(value, APP_MODES);
+}
+
+export function isDiagnosticLevel(value: unknown): value is DiagnosticLevel {
+  return isOneOf(value, DIAGNOSTIC_LEVELS);
+}
+
+export function isFrontendDiagnosticComponent(
+  value: unknown,
+): value is FrontendDiagnosticComponent {
+  return isOneOf(value, FRONTEND_DIAGNOSTIC_COMPONENTS);
+}
+
+export function isSettingsDto(value: unknown): value is SettingsDto {
+  return (
+    isRecord(value) &&
+    isLocale(value.locale) &&
+    isThemePreference(value.theme) &&
+    isAppMode(value.mode)
+  );
+}
+
+export function isGetAppInfoResponse(
+  value: unknown,
+): value is GetAppInfoResponse {
+  return (
+    isRecord(value) &&
+    typeof value.name === 'string' &&
+    typeof value.version === 'string' &&
+    typeof value.ipcProtocolVersion === 'number' &&
+    typeof value.schemaVersion === 'number'
+  );
+}
+
+export function isGetSettingsResponse(
+  value: unknown,
+): value is GetSettingsResponse {
+  return isRecord(value) && isSettingsDto(value.settings);
+}
+
+export function isUpdateSettingsResponse(
+  value: unknown,
+): value is UpdateSettingsResponse {
+  return isRecord(value) && isSettingsDto(value.settings);
+}
+
+export function isSettingsUpdatedEvent(
+  value: unknown,
+): value is SettingsUpdatedEvent {
+  return isRecord(value) && isSettingsDto(value.settings);
+}
+
+export function isOperationIdDto(value: unknown): value is OperationIdDto {
+  return typeof value === 'string' && /^[1-9][0-9]*$/.test(value);
+}
+
+export function isOperationStatusDto(
+  value: unknown,
+): value is OperationStatusDto {
+  return isOneOf(value, OPERATION_STATUSES);
+}
+
+export function isTerminalOperationStatus(
+  status: OperationStatusDto | null | undefined,
+): boolean {
+  return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+}
+
+export function isDiffScopeDto(value: unknown): value is DiffScopeDto {
+  return isOneOf(value, DIFF_SCOPES);
+}
+
+export function isChangeStatusDto(value: unknown): value is ChangeStatusDto {
+  return isOneOf(value, CHANGE_STATUSES);
+}
+
+export function isDiffLineKindDto(value: unknown): value is DiffLineKindDto {
+  return isOneOf(value, DIFF_LINE_KINDS);
+}
+
+export function isChangedFileDto(value: unknown): value is ChangedFileDto {
+  return (
+    isRecord(value) &&
+    typeof value.path === 'string' &&
+    (value.originalPath === null || typeof value.originalPath === 'string') &&
+    isChangeStatusDto(value.indexStatus) &&
+    isChangeStatusDto(value.worktreeStatus)
+  );
+}
+
+export function isGitStatusDto(value: unknown): value is GitStatusDto {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.files) &&
+    value.files.every(isChangedFileDto)
+  );
+}
+
+function isNullableNumber(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isInteger(value));
+}
+
+export function isDiffLineDto(value: unknown): value is DiffLineDto {
+  return (
+    isRecord(value) &&
+    isDiffLineKindDto(value.kind) &&
+    isNullableNumber(value.oldLine) &&
+    isNullableNumber(value.newLine) &&
+    typeof value.content === 'string' &&
+    typeof value.noNewline === 'boolean'
+  );
+}
+
+export function isDiffHunkDto(value: unknown): value is DiffHunkDto {
+  return (
+    isRecord(value) &&
+    typeof value.oldStart === 'number' &&
+    typeof value.oldLines === 'number' &&
+    typeof value.newStart === 'number' &&
+    typeof value.newLines === 'number' &&
+    typeof value.header === 'string' &&
+    Array.isArray(value.lines) &&
+    value.lines.every(isDiffLineDto)
+  );
+}
+
+export function isDiffStatsDto(value: unknown): value is DiffStatsDto {
+  return (
+    isRecord(value) &&
+    typeof value.additions === 'number' &&
+    typeof value.deletions === 'number'
+  );
+}
+
+export function isGitFileDiffDto(value: unknown): value is GitFileDiffDto {
+  return (
+    isRecord(value) &&
+    typeof value.path === 'string' &&
+    (value.oldPath === null || typeof value.oldPath === 'string') &&
+    isDiffScopeDto(value.scope) &&
+    typeof value.isBinary === 'boolean' &&
+    typeof value.modeChanged === 'boolean' &&
+    Array.isArray(value.hunks) &&
+    value.hunks.every(isDiffHunkDto) &&
+    isDiffStatsDto(value.stats)
+  );
+}
+
+export function isStartGitOperationResponse(
+  value: unknown,
+): value is StartGitOperationResponse {
+  return (
+    isRecord(value) &&
+    isOperationIdDto(value.operationId) &&
+    isOperationStatusDto(value.state)
+  );
+}
+
+export function isGetOperationResponse(
+  value: unknown,
+): value is GetOperationResponse {
+  return (
+    isRecord(value) &&
+    isOperationIdDto(value.operationId) &&
+    isOperationStatusDto(value.state) &&
+    typeof value.sequence === 'number' &&
+    (value.status === null || isGitStatusDto(value.status)) &&
+    (value.fileDiff === null || isGitFileDiffDto(value.fileDiff)) &&
+    (value.error === null || isAppError(value.error))
+  );
+}
+
+export function isCancelOperationResponse(
+  value: unknown,
+): value is CancelOperationResponse {
+  return (
+    isRecord(value) &&
+    isOperationIdDto(value.operationId) &&
+    isOperationStatusDto(value.state) &&
+    typeof value.accepted === 'boolean'
+  );
+}
+
+export function isGitOperationUpdatedEvent(
+  value: unknown,
+): value is GitOperationUpdatedEvent {
+  return (
+    isRecord(value) &&
+    isOperationIdDto(value.operationId) &&
+    isOperationStatusDto(value.state) &&
+    typeof value.sequence === 'number' &&
+    (value.error === null || isAppError(value.error))
+  );
+}
+
+export function isReportFrontendDiagnosticResponse(
+  value: unknown,
+): value is ReportFrontendDiagnosticResponse {
+  return isRecord(value) && typeof value.accepted === 'boolean';
+}
+
+export function isAppError(value: unknown): value is AppError {
+  return (
+    isRecord(value) &&
+    isOneOf(value.category, ERROR_CATEGORIES) &&
+    typeof value.code === 'string' &&
+    typeof value.message === 'string' &&
+    typeof value.retryable === 'boolean'
+  );
+}
+
+export function createAppError(
+  category: ErrorCategory,
+  code: string,
+  message: string,
+  retryable = false,
+): AppError {
+  return { category, code, message, retryable };
+}
+
+export function normalizeAppError(error: unknown): AppError {
+  if (isAppError(error)) {
+    return error;
+  }
+  if (error instanceof Error) {
+    return createAppError(
+      'Internal',
+      'INTERNAL_ERROR',
+      'An unexpected error occurred.',
+    );
+  }
+  if (typeof error === 'string' && error.trim().length > 0) {
+    return createAppError(
+      'Internal',
+      'INTERNAL_ERROR',
+      'An unexpected error occurred.',
+    );
+  }
+  return createAppError(
+    'Internal',
+    'INTERNAL_ERROR',
+    'An unexpected error occurred.',
+  );
+}
