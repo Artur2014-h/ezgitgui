@@ -10,12 +10,16 @@ use crate::application::changes::ChangesService;
 use crate::application::diagnostics::sanitize_message;
 use crate::application::git_ports::GitChangesPort;
 use crate::application::operations::{OperationRegistry, OperationShutdownReport};
+use crate::application::recovery::{
+    run_startup_local_inspection, LocalJobInspector, RecoveryJournalStore, RecoveryService,
+    RecoveryStartupError, StartupInspectionLimits, StartupInspectionReport,
+};
 use crate::application::settings::SettingsService;
 use crate::infrastructure::database::SqliteSettingsRepository;
 use crate::infrastructure::database::{self, Database, ShutdownReport, StartupError};
 use crate::infrastructure::database::{CleanupErrors, DbError};
 use crate::infrastructure::filesystem::paths::AppPaths;
-use crate::infrastructure::git::CliGitChangesAdapter;
+use crate::infrastructure::git::{CliGitChangesAdapter, WindowsLocalJobInspector};
 
 fn report_early_failure(
     logs_dir: Option<&Path>,
@@ -68,6 +72,11 @@ pub fn run_inner() -> u8 {
             return 1;
         }
     };
+    let recovery = match initialize_recovery(&database, paths.logs_dir()) {
+        Ok(recovery) => recovery,
+        Err(()) => return 1,
+    };
+    let lifecycle_recovery = recovery.clone();
     let lifecycle_db = database.clone();
     let repository = Arc::new(SqliteSettingsRepository::new(database));
     let settings = SettingsService::new(repository);
@@ -84,9 +93,16 @@ pub fn run_inner() -> u8 {
         settings,
         crate::application::diagnostics::DiagnosticService::new(),
         operations,
+        Arc::new(recovery),
     );
 
     let setup_events = Arc::clone(&operation_events);
+    tracing::debug!(
+        component = "app",
+        operation = "startup.recovery",
+        unresolved_entries = app_state.recovery.unresolved_count(),
+        "recovery admission state initialized"
+    );
     let builder = tauri::Builder::default()
         .setup(move |app| {
             setup_events.attach(app.handle().clone());
@@ -113,6 +129,7 @@ pub fn run_inner() -> u8 {
                 error = %error,
                 "failed to build Tauri application"
             );
+            lifecycle_recovery.begin_closing();
             let operations_report = shutdown_operations(&lifecycle_operations);
             log_operation_shutdown(&operations_report);
             report_early_failure(
@@ -143,6 +160,7 @@ pub fn run_inner() -> u8 {
         }
     });
 
+    lifecycle_recovery.begin_closing();
     let operations_report = shutdown_operations(&lifecycle_operations);
     let operations_complete = log_operation_shutdown(&operations_report);
 
@@ -158,6 +176,101 @@ pub fn run_inner() -> u8 {
         Err(error) => {
             log_shutdown_error(&error);
             1
+        }
+    }
+}
+
+enum RecoveryInitializationError {
+    JournalRead,
+    InspectionPersistence,
+}
+
+impl RecoveryInitializationError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::JournalRead => "STARTUP_RECOVERY_JOURNAL_FAILED",
+            Self::InspectionPersistence => "STARTUP_RECOVERY_INSPECTION_FAILED",
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            Self::JournalRead => "The recovery journal could not be read safely.",
+            Self::InspectionPersistence => {
+                "Trusted startup process confirmation could not be persisted safely."
+            }
+        }
+    }
+}
+
+fn initialize_recovery(database: &Database, logs_dir: &Path) -> Result<RecoveryService, ()> {
+    let outcome = tauri::async_runtime::block_on(async {
+        let entries = database
+            .load_unresolved_recovery_entries()
+            .await
+            .map_err(|_| RecoveryInitializationError::JournalRead)?;
+        let journal: Arc<dyn RecoveryJournalStore> = Arc::new(database.clone());
+        let service = RecoveryService::with_journal(Arc::clone(&journal), entries.clone());
+        let inspector = WindowsLocalJobInspector;
+        let report = run_startup_local_inspection(
+            journal,
+            &entries,
+            &inspector as &dyn LocalJobInspector,
+            StartupInspectionLimits::default(),
+        )
+        .await
+        .map_err(|error: RecoveryStartupError| {
+            tracing::error!(
+                component = "app",
+                operation = "startup.recovery",
+                error = %error,
+                "startup local job inspection could not persist trusted confirmation"
+            );
+            RecoveryInitializationError::InspectionPersistence
+        })?;
+        let refreshed = database
+            .load_unresolved_recovery_entries()
+            .await
+            .map_err(|_| RecoveryInitializationError::JournalRead)?;
+        service.refresh_entries(refreshed);
+        Ok::<(RecoveryService, StartupInspectionReport), RecoveryInitializationError>((
+            service, report,
+        ))
+    });
+
+    match outcome {
+        Ok((service, report)) => {
+            if service.unresolved_count() > 0 {
+                tracing::warn!(
+                    component = "app",
+                    operation = "startup.recovery",
+                    unresolved_entries = service.unresolved_count(),
+                    inspected = report.considered,
+                    confirmed = report.confirmed,
+                    skipped = report.skipped,
+                    inspection_errors = report.failed,
+                    "unresolved recovery journal entries restored; affected repositories remain blocked for write/remote operations"
+                );
+            }
+            Ok(service)
+        }
+        Err(error) => {
+            tracing::error!(
+                component = "app",
+                operation = "startup.recovery",
+                error = error.message(),
+                "failed to initialize recovery journal projection"
+            );
+            report_early_failure(Some(logs_dir), error.code(), error.message(), &[]);
+            if let Err(shutdown_error) = shutdown_database(database) {
+                tracing::error!(
+                    component = "app",
+                    operation = "shutdown",
+                    error = %shutdown_error,
+                    "database shutdown failed after recovery initialization failure"
+                );
+            }
+            Err(())
         }
     }
 }
@@ -310,6 +423,56 @@ mod tests {
         assert!(entries
             .iter()
             .any(|item| item.contains("temp remove failed")));
+    }
+
+    #[test]
+    fn initialize_recovery_restores_repository_block_from_unresolved_entry() {
+        use crate::domain::recovery::{
+            NewRecoveryEntry, OperationRecoveryKind, RecoveryBaseline, RecoveryPayload,
+        };
+        let root = tempfile::tempdir().expect("tempdir");
+        let db_path = root.path().join("data").join("easygit.db");
+        let backups = root.path().join("backups");
+        let logs = root.path().join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        let db = Database::open(
+            &db_path,
+            &backups,
+            crate::infrastructure::database::MIGRATIONS,
+            crate::infrastructure::database::StartupMode::FirstLaunch,
+        )
+        .expect("open");
+        let entry = NewRecoveryEntry {
+            operation_id: "1".to_owned(),
+            repository_key: "repo".to_owned(),
+            kind: OperationRecoveryKind::Commit,
+            job_name: "EasyGitJob-test".to_owned(),
+            baseline: RecoveryBaseline::default(),
+            payload: RecoveryPayload::default(),
+        };
+        tauri::async_runtime::block_on(db.prepare_recovery_entry(entry)).expect("prepare");
+        let coordinator = initialize_recovery(&db, &logs).expect("initialize recovery");
+        assert!(coordinator.blocks_write_or_remote("repo"));
+        assert_eq!(coordinator.unresolved_count(), 1);
+        tauri::async_runtime::block_on(db.shutdown()).expect("shutdown");
+    }
+
+    #[test]
+    fn initialize_recovery_fails_closed_when_journal_is_unreadable() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let db_path = root.path().join("data").join("easygit.db");
+        let backups = root.path().join("backups");
+        let logs = root.path().join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        let db = Database::open(
+            &db_path,
+            &backups,
+            crate::infrastructure::database::MIGRATIONS,
+            crate::infrastructure::database::StartupMode::FirstLaunch,
+        )
+        .expect("open");
+        tauri::async_runtime::block_on(db.shutdown()).expect("shutdown");
+        assert!(initialize_recovery(&db, &logs).is_err());
     }
 
     #[test]

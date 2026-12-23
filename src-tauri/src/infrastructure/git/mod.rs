@@ -4,7 +4,38 @@ pub mod diff;
 pub mod error;
 mod git_command;
 mod git_executable;
+#[cfg(windows)]
+mod job_process;
 pub mod limits;
+#[cfg(windows)]
+use job_process::recover_named_job;
+#[cfg(windows)]
+#[allow(unused_imports)]
+pub(crate) use job_process::{new_windows_job_launcher, ExpectedJobIdentity};
+
+#[cfg(windows)]
+pub(crate) struct WindowsLocalJobInspector;
+
+#[cfg(windows)]
+impl crate::application::recovery::LocalJobInspector for WindowsLocalJobInspector {
+    fn inspect_owned_job(
+        &self,
+        target: &crate::application::recovery::LocalInspectionTarget,
+        timeout: std::time::Duration,
+    ) -> Result<crate::domain::recovery::ProcessConfirmation, String> {
+        recover_named_job(
+            ExpectedJobIdentity {
+                job_name: &target.job_name,
+                pid: target.pid,
+                created_at: &target.created_at,
+                session_id: target.session_id,
+            },
+            timeout,
+            false,
+        )
+        .map_err(|error| error.to_string())
+    }
+}
 mod path;
 mod runner;
 pub mod status;

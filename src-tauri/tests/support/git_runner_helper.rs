@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
-use std::io::{self, Write};
-use std::process::ExitCode;
+use std::io::{self, Read, Write};
+use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
@@ -52,6 +52,44 @@ fn main() -> ExitCode {
             thread::sleep(Duration::from_millis(millis as u64));
             if fs::write(completed, b"completed").is_err() {
                 return ExitCode::from(IO_ERROR);
+            }
+            ExitCode::SUCCESS
+        }
+        "stdin-echo" => {
+            let mut input = Vec::new();
+            if io::stdin().read_to_end(&mut input).is_err()
+                || io::stdout().write_all(&input).is_err()
+            {
+                return ExitCode::from(IO_ERROR);
+            }
+            ExitCode::SUCCESS
+        }
+        "spawn-child-sleep" => {
+            let Some(started) = args.get(1) else {
+                return ExitCode::from(CONFIG_ERROR);
+            };
+            let millis = parse_usize(&args, 2);
+            let Some(completed) = args.get(3) else {
+                return ExitCode::from(CONFIG_ERROR);
+            };
+            let Ok(exe) = env::current_exe() else {
+                return ExitCode::from(IO_ERROR);
+            };
+            let child = Command::new(exe)
+                .arg("signal-sleep")
+                .arg(started)
+                .arg(millis.to_string())
+                .arg(completed)
+                .spawn();
+            if child.is_err() {
+                return ExitCode::from(IO_ERROR);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !std::path::Path::new(started).exists() {
+                if std::time::Instant::now() >= deadline {
+                    return ExitCode::from(IO_ERROR);
+                }
+                thread::sleep(Duration::from_millis(10));
             }
             ExitCode::SUCCESS
         }

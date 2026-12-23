@@ -18,11 +18,23 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "init",
-    sql: include_str!("../../../migrations/0001_init.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "init",
+        sql: include_str!("../../../migrations/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "recovery_journal",
+        sql: include_str!("../../../migrations/0002_recovery_journal.sql"),
+    },
+    Migration {
+        version: 3,
+        name: "recovery_verification",
+        sql: include_str!("../../../migrations/0003_recovery_verification.sql"),
+    },
+];
 
 pub fn latest_version(migrations: &[Migration]) -> u32 {
     migrations

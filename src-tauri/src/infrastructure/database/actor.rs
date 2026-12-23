@@ -14,6 +14,12 @@ use super::error::DbError;
 use super::migrations::{self, Migration};
 use super::startup::StartupMode;
 use super::verify::{foreign_key_check, integrity_check, map_sqlite, quick_check};
+use crate::domain::recovery::{
+    ConfirmationMethod, ConfirmedProcessState, LocalRecoveryVerification, NewRecoveryEntry,
+    OperationOutcome, OperationRecoveryKind, ProcessConfirmation, ProcessState, RecoveryBaseline,
+    RecoveryClassification, RecoveryJournalEntry, RecoveryPayload, RecoveryPhase,
+    RecoveryRequirement, RecoveryResolution, RecoveryState,
+};
 use crate::errors::codes;
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
@@ -231,6 +237,48 @@ enum DbCommand {
         entries: Vec<(String, String)>,
         reply: oneshot::Sender<Result<(), DbError>>,
     },
+    LoadUnresolvedRecoveryEntries {
+        reply: oneshot::Sender<Result<Vec<RecoveryJournalEntry>, DbError>>,
+    },
+    PrepareRecoveryEntry {
+        entry: Box<NewRecoveryEntry>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    MarkProcessAssigned {
+        operation_id: String,
+        pid: u32,
+        created_at: Option<String>,
+        session_id: Option<u32>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    MarkResumeAuthorized {
+        operation_id: String,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    RecordTerminalOutcome {
+        operation_id: String,
+        outcome: OperationOutcome,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    ConfirmProcessState {
+        operation_id: String,
+        confirmation: Box<ProcessConfirmation>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    BlockRecoveryEntry {
+        operation_id: String,
+        requirements: Vec<RecoveryRequirement>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    VerifyAndResolveRecoveryEntry {
+        operation_id: String,
+        resolution: Box<RecoveryResolution>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    AcknowledgeRecoveryEntry {
+        operation_id: String,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
     Shutdown {
         ack: oneshot::Sender<WorkerShutdownData>,
     },
@@ -445,6 +493,106 @@ impl Database {
     pub async fn upsert_settings(&self, entries: Vec<(String, String)>) -> Result<(), DbError> {
         self.request(|reply| DbCommand::UpsertSettings { entries, reply })
             .await
+    }
+
+    pub async fn load_unresolved_recovery_entries(
+        &self,
+    ) -> Result<Vec<RecoveryJournalEntry>, DbError> {
+        self.request(|reply| DbCommand::LoadUnresolvedRecoveryEntries { reply })
+            .await
+    }
+
+    pub async fn prepare_recovery_entry(&self, entry: NewRecoveryEntry) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::PrepareRecoveryEntry {
+            entry: Box::new(entry),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn mark_process_assigned(
+        &self,
+        operation_id: &str,
+        pid: u32,
+        created_at: Option<String>,
+        session_id: Option<u32>,
+    ) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::MarkProcessAssigned {
+            operation_id: operation_id.to_owned(),
+            pid,
+            created_at,
+            session_id,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn mark_resume_authorized(&self, operation_id: &str) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::MarkResumeAuthorized {
+            operation_id: operation_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn record_terminal_outcome(
+        &self,
+        operation_id: &str,
+        outcome: OperationOutcome,
+    ) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::RecordTerminalOutcome {
+            operation_id: operation_id.to_owned(),
+            outcome,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn confirm_process_state(
+        &self,
+        operation_id: &str,
+        confirmation: ProcessConfirmation,
+    ) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::ConfirmProcessState {
+            operation_id: operation_id.to_owned(),
+            confirmation: Box::new(confirmation),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn block_recovery_entry(
+        &self,
+        operation_id: &str,
+        requirements: Vec<RecoveryRequirement>,
+    ) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::BlockRecoveryEntry {
+            operation_id: operation_id.to_owned(),
+            requirements,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn verify_and_resolve_recovery_entry(
+        &self,
+        operation_id: &str,
+        resolution: RecoveryResolution,
+    ) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::VerifyAndResolveRecoveryEntry {
+            operation_id: operation_id.to_owned(),
+            resolution: Box::new(resolution),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn acknowledge_recovery_entry(&self, operation_id: &str) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::AcknowledgeRecoveryEntry {
+            operation_id: operation_id.to_owned(),
+            reply,
+        })
+        .await
     }
 
     async fn request<T>(
@@ -840,6 +988,86 @@ fn actor_main(
                 let result = upsert_settings(&mut conn, &entries);
                 let _ = reply.send(result);
             }
+            Some(DbCommand::LoadUnresolvedRecoveryEntries { reply }) => {
+                release_ordinary(&shared);
+                let result = load_unresolved_recovery_entries(&conn);
+                let _ = reply.send(result);
+            }
+            Some(DbCommand::PrepareRecoveryEntry { entry, reply }) => {
+                release_ordinary(&shared);
+                let result = prepare_recovery_entry(&mut conn, &entry);
+                let _ = reply.send(result);
+            }
+            Some(DbCommand::MarkProcessAssigned {
+                operation_id,
+                pid,
+                created_at,
+                session_id,
+                reply,
+            }) => {
+                release_ordinary(&shared);
+                let result = mark_process_assigned(
+                    &mut conn,
+                    &operation_id,
+                    pid,
+                    created_at.as_deref(),
+                    session_id,
+                );
+                let _ = reply.send(result);
+            }
+            Some(DbCommand::MarkResumeAuthorized {
+                operation_id,
+                reply,
+            }) => {
+                release_ordinary(&shared);
+                let result = mark_resume_authorized(&mut conn, &operation_id);
+                let _ = reply.send(result);
+            }
+            Some(DbCommand::RecordTerminalOutcome {
+                operation_id,
+                outcome,
+                reply,
+            }) => {
+                release_ordinary(&shared);
+                let result = record_terminal_outcome(&mut conn, &operation_id, outcome);
+                let _ = reply.send(result);
+            }
+            Some(DbCommand::ConfirmProcessState {
+                operation_id,
+                confirmation,
+                reply,
+            }) => {
+                release_ordinary(&shared);
+                let result = confirm_process_state(&mut conn, &operation_id, &confirmation);
+                let _ = reply.send(result);
+            }
+            Some(DbCommand::BlockRecoveryEntry {
+                operation_id,
+                requirements,
+                reply,
+            }) => {
+                release_ordinary(&shared);
+                let result = block_recovery_entry(&mut conn, &operation_id, &requirements);
+                let _ = reply.send(result);
+            }
+            Some(DbCommand::VerifyAndResolveRecoveryEntry {
+                operation_id,
+                resolution,
+                reply,
+            }) => {
+                release_ordinary(&shared);
+                let result =
+                    verify_and_resolve_recovery_entry(&mut conn, &operation_id, &resolution);
+                let _ = reply.send(result);
+            }
+            Some(DbCommand::AcknowledgeRecoveryEntry {
+                operation_id,
+                reply,
+            }) => {
+                release_ordinary(&shared);
+                let result = acknowledge_recovery_entry(&mut conn, &operation_id);
+                let _ = reply.send(result);
+            }
             Some(DbCommand::Shutdown { ack }) => {
                 let data = close_connection(conn);
                 let _ = ack.send(data.clone());
@@ -1115,6 +1343,904 @@ fn upsert_settings(conn: &mut Connection, entries: &[(String, String)]) -> Resul
     Ok(())
 }
 
+const RECOVERY_SELECT_COLUMNS: &str = "operation_id, repository_key, kind, phase, job_name,
+     process_pid, process_created_at, process_state, process_confirmed_at,
+     process_confirmation_json, session_id, resume_authorized_at,
+     recovery_state, recovery_verified_at, recovery_classification,
+     recovery_requirements_json, recovery_verification_json,
+     baseline_json, payload_json, outcome, acknowledged_at,
+     created_at, updated_at, resolved_at";
+
+fn parse_recovery_requirements(value: &str) -> Result<Vec<RecoveryRequirement>, DbError> {
+    let parsed: serde_json::Value = serde_json::from_str(value).map_err(|_| {
+        DbError::DatabaseOperationFailed(
+            "recovery journal contains invalid recovery requirements".to_owned(),
+        )
+    })?;
+    let array = if let Some(array) = parsed.get("requirements") {
+        array.clone()
+    } else if parsed.is_array() {
+        parsed
+    } else {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery journal contains invalid recovery requirements".to_owned(),
+        ));
+    };
+    serde_json::from_value::<Vec<RecoveryRequirement>>(array).map_err(|_| {
+        DbError::DatabaseOperationFailed(
+            "recovery journal contains invalid recovery requirements".to_owned(),
+        )
+    })
+}
+
+fn parse_recovery_row(row: &rusqlite::Row<'_>) -> Result<RecoveryJournalEntry, DbError> {
+    let operation_id: String = row.get(0).map_err(map_sqlite)?;
+    let repository_key: String = row.get(1).map_err(map_sqlite)?;
+    let kind_text: String = row.get(2).map_err(map_sqlite)?;
+    let phase_text: String = row.get(3).map_err(map_sqlite)?;
+    let job_name: String = row.get(4).map_err(map_sqlite)?;
+    let process_pid_raw: Option<i64> = row.get(5).map_err(map_sqlite)?;
+    let process_pid = match process_pid_raw {
+        Some(value) => Some(u32::try_from(value).map_err(|_| {
+            DbError::DatabaseOperationFailed(
+                "recovery journal contains an invalid process id".to_owned(),
+            )
+        })?),
+        None => None,
+    };
+    let process_created_at: Option<String> = row.get(6).map_err(map_sqlite)?;
+    let process_state_text: String = row.get(7).map_err(map_sqlite)?;
+    let process_confirmed_at: Option<i64> = row.get(8).map_err(map_sqlite)?;
+    let process_confirmation_json: Option<String> = row.get(9).map_err(map_sqlite)?;
+    let session_id_raw: Option<i64> = row.get(10).map_err(map_sqlite)?;
+    let session_id = match session_id_raw {
+        Some(value) => Some(u32::try_from(value).map_err(|_| {
+            DbError::DatabaseOperationFailed(
+                "recovery journal contains an invalid session id".to_owned(),
+            )
+        })?),
+        None => None,
+    };
+    let resume_authorized_at: Option<i64> = row.get(11).map_err(map_sqlite)?;
+    let recovery_state_text: String = row.get(12).map_err(map_sqlite)?;
+    let recovery_verified_at: Option<i64> = row.get(13).map_err(map_sqlite)?;
+    let recovery_classification_text: Option<String> = row.get(14).map_err(map_sqlite)?;
+    let requirements_json: Option<String> = row.get(15).map_err(map_sqlite)?;
+    let verification_json: Option<String> = row.get(16).map_err(map_sqlite)?;
+    let baseline_json: String = row.get(17).map_err(map_sqlite)?;
+    let payload_json: String = row.get(18).map_err(map_sqlite)?;
+    let outcome_text: Option<String> = row.get(19).map_err(map_sqlite)?;
+    let acknowledged_at: Option<i64> = row.get(20).map_err(map_sqlite)?;
+    let created_at: i64 = row.get(21).map_err(map_sqlite)?;
+    let updated_at: i64 = row.get(22).map_err(map_sqlite)?;
+    let resolved_at: Option<i64> = row.get(23).map_err(map_sqlite)?;
+
+    let kind = OperationRecoveryKind::parse(&kind_text).ok_or_else(|| {
+        DbError::DatabaseOperationFailed("recovery journal contains an invalid kind".to_owned())
+    })?;
+    let phase = RecoveryPhase::parse(&phase_text).ok_or_else(|| {
+        DbError::DatabaseOperationFailed("recovery journal contains an invalid phase".to_owned())
+    })?;
+    let process_state = ProcessState::parse(&process_state_text).ok_or_else(|| {
+        DbError::DatabaseOperationFailed(
+            "recovery journal contains an invalid process state".to_owned(),
+        )
+    })?;
+    let recovery_state = RecoveryState::parse(&recovery_state_text).ok_or_else(|| {
+        DbError::DatabaseOperationFailed(
+            "recovery journal contains an invalid recovery state".to_owned(),
+        )
+    })?;
+    let process_confirmation = match process_confirmation_json {
+        Some(value) => {
+            let confirmation =
+                serde_json::from_str::<ProcessConfirmation>(&value).map_err(|_| {
+                    DbError::DatabaseOperationFailed(
+                        "recovery journal contains invalid process confirmation".to_owned(),
+                    )
+                })?;
+            confirmation.validate().map_err(|_| {
+                DbError::DatabaseOperationFailed(
+                    "recovery journal contains untrusted process confirmation".to_owned(),
+                )
+            })?;
+            Some(confirmation)
+        }
+        None => None,
+    };
+    let baseline = serde_json::from_str::<RecoveryBaseline>(&baseline_json).map_err(|_| {
+        DbError::DatabaseOperationFailed(
+            "recovery journal contains invalid baseline metadata".to_owned(),
+        )
+    })?;
+    let payload = serde_json::from_str::<RecoveryPayload>(&payload_json).map_err(|_| {
+        DbError::DatabaseOperationFailed(
+            "recovery journal contains invalid payload metadata".to_owned(),
+        )
+    })?;
+    let outcome = match outcome_text {
+        Some(value) => Some(OperationOutcome::parse(&value).ok_or_else(|| {
+            DbError::DatabaseOperationFailed(
+                "recovery journal contains an invalid outcome".to_owned(),
+            )
+        })?),
+        None => None,
+    };
+    let recovery_classification = match recovery_classification_text {
+        Some(value) => Some(RecoveryClassification::parse(&value).ok_or_else(|| {
+            DbError::DatabaseOperationFailed(
+                "recovery journal contains an invalid recovery classification".to_owned(),
+            )
+        })?),
+        None => None,
+    };
+    let recovery_requirements = match requirements_json {
+        Some(value) => parse_recovery_requirements(&value)?,
+        None => Vec::new(),
+    };
+    let recovery_verification = match verification_json {
+        Some(value) => {
+            let resolution = serde_json::from_str::<RecoveryResolution>(&value).map_err(|_| {
+                DbError::DatabaseOperationFailed(
+                    "recovery journal contains invalid recovery verification".to_owned(),
+                )
+            })?;
+            resolution.process_confirmation.validate().map_err(|_| {
+                DbError::DatabaseOperationFailed(
+                    "recovery journal contains untrusted recovery verification".to_owned(),
+                )
+            })?;
+            Some(resolution)
+        }
+        None => None,
+    };
+
+    Ok(RecoveryJournalEntry {
+        operation_id,
+        repository_key,
+        kind,
+        phase,
+        job_name,
+        process_pid,
+        process_created_at,
+        process_state,
+        process_confirmed_at,
+        process_confirmation,
+        session_id,
+        resume_authorized_at,
+        recovery_state,
+        recovery_verified_at,
+        recovery_classification,
+        recovery_requirements,
+        recovery_verification,
+        baseline,
+        payload,
+        outcome,
+        acknowledged_at,
+        created_at,
+        updated_at,
+        resolved_at,
+    })
+}
+
+fn load_recovery_entry_by_id(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Option<RecoveryJournalEntry>, DbError> {
+    let sql = format!(
+        "SELECT {RECOVERY_SELECT_COLUMNS} FROM operation_recovery_journal WHERE operation_id = ?1"
+    );
+    let mut statement = conn.prepare(&sql).map_err(map_sqlite)?;
+    let mut rows = statement.query([operation_id]).map_err(map_sqlite)?;
+    match rows.next().map_err(map_sqlite)? {
+        Some(row) => parse_recovery_row(row).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn load_unresolved_recovery_entries(
+    conn: &Connection,
+) -> Result<Vec<RecoveryJournalEntry>, DbError> {
+    let sql = format!(
+        "SELECT {RECOVERY_SELECT_COLUMNS} FROM operation_recovery_journal
+         WHERE phase != 'resolved'
+         ORDER BY created_at, operation_id"
+    );
+    let mut statement = conn.prepare(&sql).map_err(map_sqlite)?;
+    let mut rows = statement.query([]).map_err(map_sqlite)?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sqlite)? {
+        entries.push(parse_recovery_row(row)?);
+    }
+    Ok(entries)
+}
+
+fn prepare_recovery_entry(conn: &mut Connection, entry: &NewRecoveryEntry) -> Result<(), DbError> {
+    entry
+        .validate()
+        .map_err(|error| DbError::DatabaseOperationFailed(error.to_string()))?;
+    let baseline_json = serde_json::to_string(&entry.baseline).map_err(|error| {
+        DbError::DatabaseOperationFailed(format!(
+            "cannot serialize recovery baseline metadata: {error}"
+        ))
+    })?;
+    let payload_json = serde_json::to_string(&entry.payload).map_err(|error| {
+        DbError::DatabaseOperationFailed(format!(
+            "cannot serialize recovery payload metadata: {error}"
+        ))
+    })?;
+    let now = crate::util::now_unix_ms();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sqlite)?;
+    transaction
+        .execute(
+            "INSERT INTO operation_recovery_journal (
+                 operation_id, repository_key, kind, phase, job_name,
+                 process_state, recovery_state, baseline_json, payload_json,
+                 created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'prepared', ?4, 'not_created', 'required',
+                       ?5, ?6, ?7, ?7)",
+            rusqlite::params![
+                entry.operation_id,
+                entry.repository_key,
+                entry.kind.as_str(),
+                entry.job_name,
+                baseline_json,
+                payload_json,
+                now,
+            ],
+        )
+        .map_err(map_sqlite)?;
+    transaction.commit().map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn mark_process_assigned(
+    conn: &mut Connection,
+    operation_id: &str,
+    pid: u32,
+    created_at: Option<&str>,
+    session_id: Option<u32>,
+) -> Result<(), DbError> {
+    if pid == 0 {
+        return Err(DbError::DatabaseOperationFailed(
+            "process id must be positive".to_owned(),
+        ));
+    }
+    let created_at = created_at
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            DbError::DatabaseOperationFailed(
+                "process creation time is required for durable assignment".to_owned(),
+            )
+        })?;
+    let session_id = session_id.ok_or_else(|| {
+        DbError::DatabaseOperationFailed(
+            "process session id is required for durable assignment".to_owned(),
+        )
+    })?;
+    let now = crate::util::now_unix_ms();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sqlite)?;
+    let updated = transaction
+        .execute(
+            "UPDATE operation_recovery_journal
+             SET phase = 'process_assigned', process_state = 'suspended',
+                 process_pid = ?2, process_created_at = ?3,
+                 session_id = ?4, updated_at = ?5
+             WHERE operation_id = ?1 AND phase = 'prepared'
+               AND process_confirmed_at IS NULL
+               AND outcome IS NULL",
+            rusqlite::params![
+                operation_id,
+                i64::from(pid),
+                created_at,
+                i64::from(session_id),
+                now
+            ],
+        )
+        .map_err(map_sqlite)?;
+    if updated != 1 {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery entry is not in prepared phase".to_owned(),
+        ));
+    }
+    transaction.commit().map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn mark_resume_authorized(conn: &mut Connection, operation_id: &str) -> Result<(), DbError> {
+    let now = crate::util::now_unix_ms();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sqlite)?;
+    let updated = transaction
+        .execute(
+            "UPDATE operation_recovery_journal
+             SET phase = 'resume_authorized', process_state = 'running',
+                 resume_authorized_at = ?2, updated_at = ?2
+             WHERE operation_id = ?1 AND phase = 'process_assigned'
+               AND process_pid IS NOT NULL
+               AND process_created_at IS NOT NULL
+               AND session_id IS NOT NULL
+               AND process_confirmed_at IS NULL
+               AND outcome IS NULL",
+            rusqlite::params![operation_id, now],
+        )
+        .map_err(map_sqlite)?;
+    if updated != 1 {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery entry is not in process_assigned phase".to_owned(),
+        ));
+    }
+    transaction.commit().map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn record_terminal_outcome(
+    conn: &mut Connection,
+    operation_id: &str,
+    outcome: OperationOutcome,
+) -> Result<(), DbError> {
+    if !outcome.is_terminal() {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery outcome must be terminal".to_owned(),
+        ));
+    }
+    let now = crate::util::now_unix_ms();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sqlite)?;
+    let updated = transaction
+        .execute(
+            "UPDATE operation_recovery_journal
+             SET outcome = ?2, phase = 'outcome_recorded',
+                 process_state = CASE
+                     WHEN process_confirmed_at IS NULL AND process_state = 'not_created'
+                     THEN 'unknown'
+                     ELSE process_state
+                 END,
+                 updated_at = ?3
+             WHERE operation_id = ?1
+               AND phase IN ('prepared', 'process_assigned', 'resume_authorized')
+               AND outcome IS NULL",
+            rusqlite::params![operation_id, outcome.as_str(), now],
+        )
+        .map_err(map_sqlite)?;
+    if updated != 1 {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery entry cannot record a terminal outcome in its current phase".to_owned(),
+        ));
+    }
+    transaction.commit().map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn confirm_process_state(
+    conn: &mut Connection,
+    operation_id: &str,
+    confirmation: &ProcessConfirmation,
+) -> Result<(), DbError> {
+    confirmation.validate().map_err(|error| {
+        DbError::DatabaseOperationFailed(format!("process confirmation failed validation: {error}"))
+    })?;
+    let now = crate::util::now_unix_ms();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sqlite)?;
+    let entry = load_recovery_entry_by_id(&transaction, operation_id)?.ok_or_else(|| {
+        DbError::DatabaseOperationFailed("recovery entry was not found".to_owned())
+    })?;
+    if entry.phase == RecoveryPhase::Resolved
+        || entry.process_confirmed_at.is_some()
+        || entry.process_confirmation.is_some()
+    {
+        return Err(DbError::DatabaseOperationFailed(
+            "process confirmation already exists or entry is resolved".to_owned(),
+        ));
+    }
+    match confirmation.state() {
+        ConfirmedProcessState::NotCreated => {
+            if let Some(job_name) = confirmation.job_name() {
+                if job_name != entry.job_name {
+                    return Err(DbError::DatabaseOperationFailed(
+                        "not-created confirmation job name does not match journal entry".to_owned(),
+                    ));
+                }
+            }
+            if !matches!(
+                entry.phase,
+                RecoveryPhase::Prepared | RecoveryPhase::OutcomeRecorded
+            ) || entry.process_pid.is_some()
+                || entry.process_created_at.is_some()
+                || entry.session_id.is_some()
+                || entry.process_state != ProcessState::NotCreated
+            {
+                return Err(DbError::DatabaseOperationFailed(
+                    "not-created confirmation does not match journal state".to_owned(),
+                ));
+            }
+            if let Some(outcome) = entry.outcome {
+                if !matches!(
+                    outcome,
+                    OperationOutcome::Failed | OperationOutcome::Unconfirmed
+                ) {
+                    return Err(DbError::DatabaseOperationFailed(
+                        "not-created confirmation conflicts with recorded outcome".to_owned(),
+                    ));
+                }
+            }
+        }
+        ConfirmedProcessState::TerminatedConfirmed => {
+            if !matches!(
+                entry.phase,
+                RecoveryPhase::ProcessAssigned
+                    | RecoveryPhase::ResumeAuthorized
+                    | RecoveryPhase::OutcomeRecorded
+            ) {
+                return Err(DbError::DatabaseOperationFailed(
+                    "terminated confirmation is not valid in the current phase".to_owned(),
+                ));
+            }
+            if confirmation.job_name() != Some(entry.job_name.as_str()) {
+                return Err(DbError::DatabaseOperationFailed(
+                    "process confirmation job name does not match journal entry".to_owned(),
+                ));
+            }
+            if matches!(
+                entry.process_state,
+                ProcessState::NotCreated | ProcessState::TerminatedConfirmed
+            ) {
+                return Err(DbError::DatabaseOperationFailed(
+                    "journal process state cannot accept terminated confirmation".to_owned(),
+                ));
+            }
+            let confirmation_pid = confirmation.pid().ok_or_else(|| {
+                DbError::DatabaseOperationFailed(
+                    "terminated process confirmation requires a PID".to_owned(),
+                )
+            })?;
+            if let Some(existing_pid) = entry.process_pid {
+                if existing_pid != confirmation_pid {
+                    return Err(DbError::DatabaseOperationFailed(
+                        "process confirmation PID does not match journal PID".to_owned(),
+                    ));
+                }
+            }
+            if let Some(existing_created) = entry.process_created_at.as_deref() {
+                if confirmation.created_at() != Some(existing_created) {
+                    return Err(DbError::DatabaseOperationFailed(
+                        "process confirmation creation time does not match journal".to_owned(),
+                    ));
+                }
+            }
+            if let Some(existing_session) = entry.session_id {
+                if confirmation.session_id() != Some(existing_session) {
+                    return Err(DbError::DatabaseOperationFailed(
+                        "process confirmation session does not match journal".to_owned(),
+                    ));
+                }
+            }
+            match confirmation.method() {
+                ConfirmationMethod::JobActiveProcessesZero => {
+                    if confirmation.active_processes() != Some(0) {
+                        return Err(DbError::DatabaseOperationFailed(
+                            "process confirmation requires zero active processes".to_owned(),
+                        ));
+                    }
+                }
+                ConfirmationMethod::JobAbsentPidAbsent | ConfirmationMethod::JobAbsentPidReused => {
+                    if confirmation.active_processes().is_some() {
+                        return Err(DbError::DatabaseOperationFailed(
+                            "absent-job confirmation must not claim active process count"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                ConfirmationMethod::NoProcessCreated => {
+                    return Err(DbError::DatabaseOperationFailed(
+                        "terminated confirmation method is invalid".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    let confirmation_json = serde_json::to_string(confirmation).map_err(|error| {
+        DbError::DatabaseOperationFailed(format!("cannot serialize process confirmation: {error}"))
+    })?;
+    let new_process_state = match confirmation.state() {
+        ConfirmedProcessState::NotCreated => "not_created",
+        ConfirmedProcessState::TerminatedConfirmed => "terminated_confirmed",
+    };
+    let updated = transaction
+        .execute(
+            "UPDATE operation_recovery_journal
+             SET process_state = ?2, process_confirmed_at = ?3,
+                 process_confirmation_json = ?4,
+                 process_pid = COALESCE(process_pid, ?5),
+                 process_created_at = COALESCE(process_created_at, ?6),
+                 session_id = COALESCE(session_id, ?7),
+                 updated_at = ?3
+             WHERE operation_id = ?1 AND phase != 'resolved'
+               AND process_confirmed_at IS NULL
+               AND process_confirmation_json IS NULL",
+            rusqlite::params![
+                operation_id,
+                new_process_state,
+                now,
+                confirmation_json,
+                confirmation.pid().map(i64::from),
+                confirmation.created_at(),
+                confirmation.session_id().map(i64::from),
+            ],
+        )
+        .map_err(map_sqlite)?;
+    if updated != 1 {
+        return Err(DbError::DatabaseOperationFailed(
+            "process confirmation could not be recorded".to_owned(),
+        ));
+    }
+    transaction.commit().map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn block_recovery_entry(
+    conn: &mut Connection,
+    operation_id: &str,
+    requirements: &[RecoveryRequirement],
+) -> Result<(), DbError> {
+    if requirements.is_empty()
+        || requirements.iter().any(|requirement| {
+            requirement.code.trim().is_empty() || requirement.message.trim().is_empty()
+        })
+    {
+        return Err(DbError::DatabaseOperationFailed(
+            "blocked recovery entry requires non-empty requirements".to_owned(),
+        ));
+    }
+    let requirements_json = serde_json::to_string(&serde_json::json!({
+        "requirements": requirements,
+    }))
+    .map_err(|error| {
+        DbError::DatabaseOperationFailed(format!("cannot serialize recovery requirements: {error}"))
+    })?;
+    let now = crate::util::now_unix_ms();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sqlite)?;
+    let updated = transaction
+        .execute(
+            "UPDATE operation_recovery_journal
+             SET recovery_state = 'blocked',
+                 recovery_requirements_json = ?2,
+                 updated_at = ?3
+             WHERE operation_id = ?1 AND phase != 'resolved'
+               AND recovery_state != 'verified'",
+            rusqlite::params![operation_id, requirements_json, now],
+        )
+        .map_err(map_sqlite)?;
+    if updated != 1 {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery entry cannot be blocked in its current state".to_owned(),
+        ));
+    }
+    transaction.commit().map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn validate_json_object_evidence(evidence: &str, label: &str) -> Result<(), DbError> {
+    let value: serde_json::Value = serde_json::from_str(evidence).map_err(|_| {
+        DbError::DatabaseOperationFailed(format!("{label} evidence_json is not valid JSON"))
+    })?;
+    if !value.is_object() {
+        return Err(DbError::DatabaseOperationFailed(format!(
+            "{label} evidence_json must be a JSON object"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_resolution_for_entry(
+    entry: &RecoveryJournalEntry,
+    resolution: &RecoveryResolution,
+) -> Result<(), DbError> {
+    if entry.phase != RecoveryPhase::OutcomeRecorded {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery entry is not in outcome_recorded phase".to_owned(),
+        ));
+    }
+    let outcome = entry.outcome.ok_or_else(|| {
+        DbError::DatabaseOperationFailed(
+            "recovery entry has no recorded terminal outcome".to_owned(),
+        )
+    })?;
+    if !outcome.is_terminal() {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery entry outcome is not terminal".to_owned(),
+        ));
+    }
+    if entry.process_confirmed_at.is_none() || entry.process_confirmation.is_none() {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery entry has no trusted process confirmation".to_owned(),
+        ));
+    }
+    let stored_confirmation = entry.process_confirmation.as_ref().ok_or_else(|| {
+        DbError::DatabaseOperationFailed("stored process confirmation is missing".to_owned())
+    })?;
+    stored_confirmation.validate().map_err(|error| {
+        DbError::DatabaseOperationFailed(format!("stored process confirmation is invalid: {error}"))
+    })?;
+    if stored_confirmation != &resolution.process_confirmation {
+        return Err(DbError::DatabaseOperationFailed(
+            "resolution process confirmation does not match stored confirmation".to_owned(),
+        ));
+    }
+    if !stored_confirmation.is_confirmed_terminal_or_not_created() {
+        return Err(DbError::DatabaseOperationFailed(
+            "process confirmation is not trusted terminal evidence".to_owned(),
+        ));
+    }
+    match stored_confirmation.state() {
+        ConfirmedProcessState::NotCreated => {
+            if !matches!(
+                outcome,
+                OperationOutcome::Failed | OperationOutcome::Unconfirmed
+            ) {
+                return Err(DbError::DatabaseOperationFailed(
+                    "not-created process confirmation cannot resolve a successful outcome"
+                        .to_owned(),
+                ));
+            }
+            if entry.process_state != ProcessState::NotCreated
+                || stored_confirmation.method() != ConfirmationMethod::NoProcessCreated
+                || entry.process_pid.is_some()
+                || entry.process_created_at.is_some()
+                || entry.session_id.is_some()
+            {
+                return Err(DbError::DatabaseOperationFailed(
+                    "not-created confirmation conflicts with journal process state".to_owned(),
+                ));
+            }
+        }
+        ConfirmedProcessState::TerminatedConfirmed => {
+            if entry.process_state != ProcessState::TerminatedConfirmed
+                || entry.process_pid != stored_confirmation.pid()
+                || entry.process_pid.is_none()
+                || entry.process_created_at.as_deref() != stored_confirmation.created_at()
+                || entry.process_created_at.is_none()
+                || entry.session_id != stored_confirmation.session_id()
+                || entry.session_id.is_none()
+                || stored_confirmation.job_name() != Some(entry.job_name.as_str())
+            {
+                return Err(DbError::DatabaseOperationFailed(
+                    "terminated confirmation does not match journal process identity".to_owned(),
+                ));
+            }
+        }
+    }
+    if let Some(expected_classification) = RecoveryClassification::from_outcome(outcome) {
+        if expected_classification != resolution.classification {
+            return Err(DbError::DatabaseOperationFailed(
+                "recovery classification conflicts with recorded outcome".to_owned(),
+            ));
+        }
+    } else if outcome != OperationOutcome::Unconfirmed {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery outcome must be terminal".to_owned(),
+        ));
+    }
+    if resolution.verified_at <= 0 {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery verification timestamp is required".to_owned(),
+        ));
+    }
+
+    let local = resolution.local.as_ref();
+    let remote = resolution.remote.as_ref();
+    let validate_local = |label: &str| -> Result<&LocalRecoveryVerification, DbError> {
+        let local = local.ok_or_else(|| {
+            DbError::DatabaseOperationFailed(format!(
+                "{label} recovery requires local recovery verification"
+            ))
+        })?;
+        if !local.validate_identity(&entry.operation_id, &entry.repository_key, entry.kind) {
+            return Err(DbError::DatabaseOperationFailed(
+                "local recovery verification does not match journal entry".to_owned(),
+            ));
+        }
+        if local.classification != resolution.classification {
+            return Err(DbError::DatabaseOperationFailed(
+                "local recovery classification conflicts with resolution".to_owned(),
+            ));
+        }
+        if local.verified_at <= 0 {
+            return Err(DbError::DatabaseOperationFailed(
+                "local recovery verification timestamp is required".to_owned(),
+            ));
+        }
+        if !entry.baseline.snapshot_hash.is_empty()
+            && local.baseline_snapshot_hash != entry.baseline.snapshot_hash
+        {
+            return Err(DbError::DatabaseOperationFailed(
+                "local recovery baseline snapshot does not match journal baseline".to_owned(),
+            ));
+        }
+        validate_json_object_evidence(&local.evidence_json, "local recovery")?;
+        Ok(local)
+    };
+
+    match entry.kind {
+        OperationRecoveryKind::Stage
+        | OperationRecoveryKind::Unstage
+        | OperationRecoveryKind::Discard
+        | OperationRecoveryKind::Commit => {
+            validate_local("local operation")?;
+        }
+        OperationRecoveryKind::Fetch => {
+            validate_local("fetch")?;
+        }
+        OperationRecoveryKind::Push => {
+            validate_local("push")?;
+            if entry.resume_authorized_at.is_some() {
+                let remote = remote.ok_or_else(|| {
+                    DbError::DatabaseOperationFailed(
+                        "push after resume authorization requires remote ref verification"
+                            .to_owned(),
+                    )
+                })?;
+                if !remote.validate_identity(&entry.operation_id, &entry.repository_key, entry.kind)
+                    || remote.result != crate::domain::recovery::RemoteVerificationResult::Verified
+                    || !remote.requirements.is_empty()
+                    || remote.observed_oid != remote.expected_after_oid
+                    || remote.observed_oid.is_none()
+                    || !matches!(
+                        resolution.classification,
+                        RecoveryClassification::Succeeded
+                            | RecoveryClassification::PartiallySucceeded
+                    )
+                {
+                    return Err(DbError::DatabaseOperationFailed(
+                        "push remote verification is insufficient or ambiguous".to_owned(),
+                    ));
+                }
+                if let Some(expected_after) = entry.payload.expected_after_oid.as_deref() {
+                    if remote.expected_after_oid.as_deref() != Some(expected_after) {
+                        return Err(DbError::DatabaseOperationFailed(
+                            "push verification expected_after_oid does not match journal"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                if let Some(expected_before) = entry.payload.expected_before_oid.as_deref() {
+                    if remote.expected_before_oid.as_deref() != Some(expected_before) {
+                        return Err(DbError::DatabaseOperationFailed(
+                            "push verification expected_before_oid does not match journal"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                if let Some(remote_name) = entry.payload.remote.as_deref() {
+                    if remote.remote_name != remote_name {
+                        return Err(DbError::DatabaseOperationFailed(
+                            "push verification remote does not match journal".to_owned(),
+                        ));
+                    }
+                }
+                if let Some(remote_ref) = entry.payload.remote_ref.as_deref() {
+                    if remote.remote_ref != remote_ref {
+                        return Err(DbError::DatabaseOperationFailed(
+                            "push verification ref does not match journal".to_owned(),
+                        ));
+                    }
+                }
+                validate_json_object_evidence(&remote.evidence_json, "push remote")?;
+            }
+        }
+        OperationRecoveryKind::Pull => {
+            let local = validate_local("pull")?;
+            let evidence: serde_json::Value =
+                serde_json::from_str(&local.evidence_json).map_err(|_| {
+                    DbError::DatabaseOperationFailed(
+                        "pull verification evidence_json is not valid JSON".to_owned(),
+                    )
+                })?;
+            if evidence.get("fetch").is_none() || evidence.get("integration").is_none() {
+                return Err(DbError::DatabaseOperationFailed(
+                    "pull verification requires separate fetch and integration evidence".to_owned(),
+                ));
+            }
+        }
+    }
+
+    if let Some(remote) = remote {
+        if !remote.validate_identity(&entry.operation_id, &entry.repository_key, entry.kind)
+            || remote.result != crate::domain::recovery::RemoteVerificationResult::Verified
+            || !remote.requirements.is_empty()
+        {
+            return Err(DbError::DatabaseOperationFailed(
+                "remote recovery verification is not verified".to_owned(),
+            ));
+        }
+        if remote.verified_at <= 0 {
+            return Err(DbError::DatabaseOperationFailed(
+                "remote recovery verification timestamp is required".to_owned(),
+            ));
+        }
+        validate_json_object_evidence(&remote.evidence_json, "remote recovery")?;
+    }
+    Ok(())
+}
+
+fn verify_and_resolve_recovery_entry(
+    conn: &mut Connection,
+    operation_id: &str,
+    resolution: &RecoveryResolution,
+) -> Result<(), DbError> {
+    let now = crate::util::now_unix_ms();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sqlite)?;
+    let entry = load_recovery_entry_by_id(&transaction, operation_id)?.ok_or_else(|| {
+        DbError::DatabaseOperationFailed("recovery entry was not found".to_owned())
+    })?;
+    validate_resolution_for_entry(&entry, resolution)?;
+    let verification_json = serde_json::to_string(resolution).map_err(|error| {
+        DbError::DatabaseOperationFailed(format!("cannot serialize recovery verification: {error}"))
+    })?;
+    let updated = transaction
+        .execute(
+            "UPDATE operation_recovery_journal
+             SET phase = 'resolved', recovery_state = 'verified',
+                 recovery_verified_at = ?2, recovery_classification = ?3,
+                 recovery_verification_json = ?4,
+                 recovery_requirements_json = NULL,
+                 resolved_at = ?5, updated_at = ?5
+             WHERE operation_id = ?1 AND phase = 'outcome_recorded'
+               AND process_confirmed_at IS NOT NULL
+               AND outcome IS NOT NULL
+               AND recovery_state != 'verified'",
+            rusqlite::params![
+                operation_id,
+                now,
+                resolution.classification.as_str(),
+                verification_json,
+                now
+            ],
+        )
+        .map_err(map_sqlite)?;
+    if updated != 1 {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery entry could not be resolved".to_owned(),
+        ));
+    }
+    transaction.commit().map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn acknowledge_recovery_entry(conn: &mut Connection, operation_id: &str) -> Result<(), DbError> {
+    let now = crate::util::now_unix_ms();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sqlite)?;
+    let updated = transaction
+        .execute(
+            "UPDATE operation_recovery_journal
+             SET acknowledged_at = COALESCE(acknowledged_at, ?2), updated_at = ?2
+             WHERE operation_id = ?1 AND phase != 'resolved'",
+            rusqlite::params![operation_id, now],
+        )
+        .map_err(map_sqlite)?;
+    if updated != 1 {
+        return Err(DbError::DatabaseOperationFailed(
+            "recovery entry is not an unresolved recovery entry".to_owned(),
+        ));
+    }
+    transaction.commit().map_err(map_sqlite)?;
+    Ok(())
+}
+
 fn drain_queue(rx: &mut mpsc::Receiver<DbCommand>) {
     while let Ok(command) = rx.try_recv() {
         match command {
@@ -1122,6 +2248,19 @@ fn drain_queue(rx: &mut mpsc::Receiver<DbCommand>) {
                 let _ = reply.send(Err(DbError::Closed));
             }
             DbCommand::UpsertSettings { reply, .. } => {
+                let _ = reply.send(Err(DbError::Closed));
+            }
+            DbCommand::LoadUnresolvedRecoveryEntries { reply } => {
+                let _ = reply.send(Err(DbError::Closed));
+            }
+            DbCommand::PrepareRecoveryEntry { reply, .. }
+            | DbCommand::MarkProcessAssigned { reply, .. }
+            | DbCommand::MarkResumeAuthorized { reply, .. }
+            | DbCommand::RecordTerminalOutcome { reply, .. }
+            | DbCommand::ConfirmProcessState { reply, .. }
+            | DbCommand::BlockRecoveryEntry { reply, .. }
+            | DbCommand::VerifyAndResolveRecoveryEntry { reply, .. }
+            | DbCommand::AcknowledgeRecoveryEntry { reply, .. } => {
                 let _ = reply.send(Err(DbError::Closed));
             }
             DbCommand::Shutdown { ack } => {
@@ -1508,7 +2647,15 @@ mod tests {
             StartupMode::FirstLaunch,
         )
         .expect("first launch");
-        assert_eq!(version, 1);
+        assert_eq!(version, 3);
+        let recovery_table: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operation_recovery_journal')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("recovery table");
+        assert_eq!(recovery_table, 1);
         assert!(db_path.is_file());
         assert!(conn.close().is_ok());
         assert!(
@@ -1519,6 +2666,45 @@ mod tests {
                     .is_none(),
             "fresh launch must not create a backup"
         );
+    }
+
+    #[test]
+    fn existing_real_v1_database_migrates_to_recovery_journal_v3_with_backup() {
+        let root = tempdir().expect("temp root");
+        let db_path = root.path().join("data").join("easygit.db");
+        let backups_dir = root.path().join("backups");
+
+        let v1_only = &migrations::MIGRATIONS[..1];
+        let (conn, version) =
+            prepare_connection(&db_path, &backups_dir, v1_only, StartupMode::FirstLaunch)
+                .expect("v1 database");
+        assert_eq!(version, 1);
+        assert!(conn.close().is_ok());
+
+        let (conn, version) = prepare_connection(
+            &db_path,
+            &backups_dir,
+            migrations::MIGRATIONS,
+            StartupMode::Existing,
+        )
+        .expect("v1 to v3 migration");
+        assert_eq!(version, 3);
+        let recovery_table: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operation_recovery_journal')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("recovery table");
+        assert_eq!(recovery_table, 1);
+        assert!(conn.close().is_ok());
+
+        let backup_files: Vec<PathBuf> = fs::read_dir(&backups_dir)
+            .expect("backups")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(backup_files.len(), 1);
+        assert!(backup_files[0].is_file());
     }
 
     #[test]
@@ -1709,6 +2895,537 @@ mod tests {
 }
 
 #[cfg(test)]
+mod recovery_journal_tests {
+    use super::*;
+    use crate::domain::recovery::{
+        CleanupDiagnostic, CleanupDiagnosticKind, ConfirmationMethod, ConfirmedProcessState,
+        LocalRecoveryVerification, NewRecoveryEntry, OperationOutcome, OperationRecoveryKind,
+        ProcessConfirmation, RecoveryBaseline, RecoveryClassification, RecoveryJournalEntry,
+        RecoveryPayload, RecoveryPhase, RecoveryResolution, RemoteRecoveryVerification,
+        RemoteVerificationResult,
+    };
+    use crate::infrastructure::database::MIGRATIONS;
+    use tempfile::tempdir;
+
+    fn new_entry(operation_id: &str, job_name: &str) -> NewRecoveryEntry {
+        NewRecoveryEntry {
+            operation_id: operation_id.to_owned(),
+            repository_key: "repo-key".to_owned(),
+            kind: OperationRecoveryKind::Push,
+            job_name: job_name.to_owned(),
+            baseline: RecoveryBaseline {
+                snapshot_hash: "snapshot".to_owned(),
+                generation: 1,
+                head_oid: Some("abc".to_owned()),
+                head_ref: Some("refs/heads/main".to_owned()),
+                index_fingerprint: Some("idx".to_owned()),
+                worktree_fingerprint: Some("wt".to_owned()),
+            },
+            payload: RecoveryPayload {
+                paths: vec!["src/lib.rs".to_owned()],
+                expected_before_oid: Some("before".to_owned()),
+                expected_after_oid: Some("after".to_owned()),
+                remote: Some("origin".to_owned()),
+                remote_ref: Some("refs/heads/main".to_owned()),
+                local_branch: Some("main".to_owned()),
+                destination_branch: Some("main".to_owned()),
+            },
+        }
+    }
+
+    fn confirmation() -> ProcessConfirmation {
+        ProcessConfirmation::confirmed_for_tests(
+            ConfirmedProcessState::TerminatedConfirmed,
+            Some("EasyGitJob-1".to_owned()),
+            Some(4242),
+            Some("12345".to_owned()),
+            Some(1),
+            Some(0),
+            ConfirmationMethod::JobActiveProcessesZero,
+            Vec::new(),
+            100,
+        )
+        .expect("confirmation")
+    }
+
+    fn resolution(confirmation: ProcessConfirmation) -> RecoveryResolution {
+        RecoveryResolution {
+            classification: RecoveryClassification::Succeeded,
+            process_confirmation: confirmation,
+            local: Some(LocalRecoveryVerification {
+                operation_id: "1".to_owned(),
+                repository_key: "repo-key".to_owned(),
+                kind: OperationRecoveryKind::Push,
+                baseline_snapshot_hash: "snapshot".to_owned(),
+                observed_snapshot_hash: "observed".to_owned(),
+                head_before: Some("abc".to_owned()),
+                head_after: Some("def".to_owned()),
+                index_before: "idx-before".to_owned(),
+                index_after: "idx-after".to_owned(),
+                worktree_before: "wt-before".to_owned(),
+                worktree_after: "wt-after".to_owned(),
+                selected_paths: vec!["src/lib.rs".to_owned()],
+                evidence_json: "{}".to_owned(),
+                classification: RecoveryClassification::Succeeded,
+                verified_at: 100,
+            }),
+            remote: Some(RemoteRecoveryVerification {
+                operation_id: "1".to_owned(),
+                repository_key: "repo-key".to_owned(),
+                kind: OperationRecoveryKind::Push,
+                remote_name: "origin".to_owned(),
+                remote_ref: "refs/heads/main".to_owned(),
+                expected_before_oid: Some("before".to_owned()),
+                expected_after_oid: Some("after".to_owned()),
+                observed_oid: Some("after".to_owned()),
+                result: RemoteVerificationResult::Verified,
+                evidence_json: "{}".to_owned(),
+                requirements: Vec::new(),
+                verified_at: 100,
+            }),
+            verified_at: 100,
+        }
+    }
+
+    async fn open_db(root: &Path) -> Database {
+        let db_path = root.join("data").join("easygit.db");
+        let backups = root.join("backups");
+        Database::open(&db_path, &backups, MIGRATIONS, StartupMode::FirstLaunch)
+            .expect("database open")
+    }
+
+    #[tokio::test]
+    async fn recovery_journal_phase_transitions_and_resolution() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        let entry = new_entry("1", "EasyGitJob-1");
+        db.prepare_recovery_entry(entry).await.expect("prepare");
+        let loaded = db.load_unresolved_recovery_entries().await.expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].phase, RecoveryPhase::Prepared);
+        assert_eq!(loaded[0].process_pid, None);
+
+        db.mark_process_assigned("1", 4242, Some("12345".to_owned()), Some(1))
+            .await
+            .expect("assign");
+        db.mark_resume_authorized("1")
+            .await
+            .expect("resume authorized");
+        db.record_terminal_outcome("1", OperationOutcome::Succeeded)
+            .await
+            .expect("outcome");
+        let loaded = db.load_unresolved_recovery_entries().await.expect("load");
+        assert_eq!(loaded[0].phase, RecoveryPhase::OutcomeRecorded);
+        assert_eq!(loaded[0].outcome, Some(OperationOutcome::Succeeded));
+        assert_eq!(loaded[0].process_pid, Some(4242));
+
+        let stored_confirmation = confirmation();
+        db.confirm_process_state("1", stored_confirmation.clone())
+            .await
+            .expect("confirm");
+        let loaded = db.load_unresolved_recovery_entries().await.expect("load");
+        assert_eq!(loaded[0].process_state, ProcessState::TerminatedConfirmed);
+        assert_eq!(
+            loaded[0].process_confirmation,
+            Some(stored_confirmation.clone())
+        );
+        assert_eq!(loaded[0].recovery_state, RecoveryState::Required);
+
+        db.verify_and_resolve_recovery_entry("1", resolution(stored_confirmation))
+            .await
+            .expect("resolve");
+        assert!(db
+            .load_unresolved_recovery_entries()
+            .await
+            .expect("load")
+            .is_empty());
+        db.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn invalid_phase_transitions_are_rejected() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        db.prepare_recovery_entry(new_entry("1", "EasyGitJob-1"))
+            .await
+            .expect("prepare");
+        assert!(db.mark_resume_authorized("1").await.is_err());
+        assert!(db
+            .record_terminal_outcome("1", OperationOutcome::Running)
+            .await
+            .is_err());
+        assert!(db
+            .verify_and_resolve_recovery_entry("1", resolution(confirmation()))
+            .await
+            .is_err());
+        db.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn duplicate_job_name_rolls_back_without_partial_row() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        db.prepare_recovery_entry(new_entry("1", "EasyGitJob-same"))
+            .await
+            .expect("first");
+        assert!(db
+            .prepare_recovery_entry(new_entry("2", "EasyGitJob-same"))
+            .await
+            .is_err());
+        let loaded = db.load_unresolved_recovery_entries().await.expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].operation_id, "1");
+        db.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_entry_persists_across_reopen_and_ack_does_not_unblock() {
+        let root = tempdir().expect("tempdir");
+        {
+            let db = open_db(root.path()).await;
+            db.prepare_recovery_entry(new_entry("1", "EasyGitJob-1"))
+                .await
+                .expect("prepare");
+            db.mark_process_assigned("1", 7, Some("12345".to_owned()), Some(1))
+                .await
+                .expect("assigned");
+            db.mark_resume_authorized("1")
+                .await
+                .expect("resume authorized");
+            db.record_terminal_outcome("1", OperationOutcome::Unconfirmed)
+                .await
+                .expect("unconfirmed");
+            assert!(db
+                .verify_and_resolve_recovery_entry("1", resolution(confirmation()))
+                .await
+                .is_err());
+            db.acknowledge_recovery_entry("1").await.expect("ack");
+            let loaded = db.load_unresolved_recovery_entries().await.expect("load");
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].phase, RecoveryPhase::OutcomeRecorded);
+            assert!(loaded[0].acknowledged_at.is_some());
+            assert_eq!(loaded[0].outcome, Some(OperationOutcome::Unconfirmed));
+            db.shutdown().await.expect("shutdown");
+        }
+
+        let db_path = root.path().join("data").join("easygit.db");
+        let backups = root.path().join("backups");
+        let reopened =
+            Database::open(&db_path, &backups, MIGRATIONS, StartupMode::Existing).expect("reopen");
+        let loaded = reopened
+            .load_unresolved_recovery_entries()
+            .await
+            .expect("load after restart");
+        assert_eq!(loaded.len(), 1);
+        let entry: &RecoveryJournalEntry = &loaded[0];
+        assert_eq!(entry.operation_id, "1");
+        assert_eq!(entry.outcome, Some(OperationOutcome::Unconfirmed));
+        assert!(entry.acknowledged_at.is_some());
+        assert!(reopened
+            .verify_and_resolve_recovery_entry("1", resolution(confirmation()))
+            .await
+            .is_err());
+        reopened.shutdown().await.expect("shutdown reopened");
+    }
+
+    #[tokio::test]
+    async fn journal_metadata_does_not_contain_secret_fields() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        let mut entry = new_entry("1", "EasyGitJob-1");
+        entry.payload.remote = Some("origin".to_owned());
+        db.prepare_recovery_entry(entry).await.expect("prepare");
+        let loaded = db.load_unresolved_recovery_entries().await.expect("load");
+        let serialized = serde_json::to_string(&loaded[0]).expect("serialize");
+        assert!(!serialized.contains("token"));
+        assert!(!serialized.contains("password"));
+        assert!(!serialized.contains("Authorization"));
+        assert!(!serialized.contains("secret"));
+        db.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn journal_load_fails_closed_after_database_shutdown() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        db.shutdown().await.expect("shutdown");
+        assert!(matches!(
+            db.load_unresolved_recovery_entries().await,
+            Err(DbError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn forged_process_confirmation_is_rejected_by_database() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        db.prepare_recovery_entry(new_entry("1", "EasyGitJob-1"))
+            .await
+            .expect("prepare");
+        db.mark_process_assigned("1", 4242, Some("12345".to_owned()), Some(1))
+            .await
+            .expect("assign");
+        let wrong_job = ProcessConfirmation::confirmed_for_tests(
+            ConfirmedProcessState::TerminatedConfirmed,
+            Some("EasyGitJob-other".to_owned()),
+            Some(4242),
+            Some("12345".to_owned()),
+            Some(1),
+            Some(0),
+            ConfirmationMethod::JobActiveProcessesZero,
+            Vec::new(),
+            100,
+        )
+        .expect("confirmation");
+        assert!(db.confirm_process_state("1", wrong_job).await.is_err());
+
+        let blocking = vec![CleanupDiagnostic::new(
+            CleanupDiagnosticKind::JobQueryFailed,
+            "query failed",
+            true,
+        )];
+        assert!(ProcessConfirmation::confirmed_for_tests(
+            ConfirmedProcessState::TerminatedConfirmed,
+            Some("EasyGitJob-1".to_owned()),
+            Some(4242),
+            Some("12345".to_owned()),
+            Some(1),
+            Some(0),
+            ConfirmationMethod::JobActiveProcessesZero,
+            blocking,
+            100,
+        )
+        .is_err());
+
+        db.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn legacy_v2_resolved_rows_migrate_to_blocked_unknown_preserving_history() {
+        let root = tempdir().expect("tempdir");
+        let db_path = root.path().join("data").join("easygit.db");
+        let backups = root.path().join("backups");
+        let v2_only = &MIGRATIONS[..2];
+        let (conn, version) =
+            prepare_connection(&db_path, &backups, v2_only, StartupMode::FirstLaunch)
+                .expect("v2 database");
+        assert_eq!(version, 2);
+        conn.execute(
+            "INSERT INTO operation_recovery_journal (
+                 operation_id, repository_key, kind, phase, job_name,
+                 process_pid, process_created_at, baseline_json, payload_json,
+                 outcome, created_at, updated_at, resolved_at
+             ) VALUES (?1, ?2, ?3, 'resolved', ?4, 4242, '12345',
+                       '{\"snapshot_hash\":\"snapshot\",\"generation\":1}', '{}',
+                       'succeeded', 1, 2, 999)",
+            rusqlite::params!["legacy", "repo-key", "push", "EasyGitJob-1",],
+        )
+        .expect("insert legacy resolved row");
+        assert!(conn.close().is_ok());
+
+        let db = Database::open(&db_path, &backups, MIGRATIONS, StartupMode::Existing)
+            .expect("migrate v2 to v3");
+        let loaded = db.load_unresolved_recovery_entries().await.expect("load");
+        assert_eq!(loaded.len(), 1);
+        let entry = &loaded[0];
+        assert_eq!(entry.operation_id, "legacy");
+        assert_eq!(entry.phase, RecoveryPhase::OutcomeRecorded);
+        assert_eq!(entry.process_state, ProcessState::Unknown);
+        assert_eq!(entry.recovery_state, RecoveryState::Blocked);
+        assert_eq!(entry.outcome, Some(OperationOutcome::Succeeded));
+        assert_eq!(entry.process_pid, Some(4242));
+        assert_eq!(entry.process_created_at.as_deref(), Some("12345"));
+        assert!(entry.resolved_at.is_none());
+        assert!(entry
+            .recovery_requirements
+            .iter()
+            .any(|requirement| { requirement.code == "legacy_v2_resolution_without_v3_evidence" }));
+
+        let legacy_entry = loaded[0].clone();
+        let resolution_for_legacy = recovery_resolution_with(
+            ProcessConfirmation::confirmed_for_tests(
+                ConfirmedProcessState::TerminatedConfirmed,
+                Some("EasyGitJob-1".to_owned()),
+                Some(4242),
+                Some("12345".to_owned()),
+                Some(1),
+                Some(0),
+                ConfirmationMethod::JobActiveProcessesZero,
+                Vec::new(),
+                100,
+            )
+            .expect("confirmation"),
+            OperationRecoveryKind::Push,
+        );
+        assert!(db
+            .verify_and_resolve_recovery_entry("legacy", resolution_for_legacy)
+            .await
+            .is_err());
+        let _ = legacy_entry;
+        db.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn unresolved_delete_is_forbidden_and_resolved_rows_are_immutable() {
+        let root = tempdir().expect("tempdir");
+        let db_path = root.path().join("data").join("easygit.db");
+        let backups = root.path().join("backups");
+        {
+            let db = open_db(root.path()).await;
+            db.prepare_recovery_entry(new_entry("1", "EasyGitJob-1"))
+                .await
+                .expect("prepare");
+            db.shutdown().await.expect("shutdown");
+        }
+        {
+            let conn = Connection::open(&db_path).expect("raw connection");
+            let delete_unresolved = conn.execute(
+                "DELETE FROM operation_recovery_journal WHERE operation_id = '1'",
+                [],
+            );
+            assert!(delete_unresolved.is_err());
+        }
+        let db =
+            Database::open(&db_path, &backups, MIGRATIONS, StartupMode::Existing).expect("reopen");
+        db.mark_process_assigned("1", 4242, Some("12345".to_owned()), Some(1))
+            .await
+            .expect("assign");
+        db.mark_resume_authorized("1").await.expect("resume");
+        db.record_terminal_outcome("1", OperationOutcome::Succeeded)
+            .await
+            .expect("outcome");
+        let stored = confirmation();
+        db.confirm_process_state("1", stored.clone())
+            .await
+            .expect("confirm");
+        assert!(db.confirm_process_state("1", stored.clone()).await.is_err());
+        db.verify_and_resolve_recovery_entry("1", resolution(stored))
+            .await
+            .expect("resolve");
+        db.shutdown().await.expect("shutdown");
+
+        let conn = Connection::open(&db_path).expect("raw connection");
+        assert!(conn
+            .execute(
+                "UPDATE operation_recovery_journal SET updated_at = updated_at + 1 WHERE operation_id = '1'",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "DELETE FROM operation_recovery_journal WHERE operation_id = '1'",
+                [],
+            )
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn forged_builder_confirmation_is_rejected_before_sqlite_update() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        db.prepare_recovery_entry(new_entry("1", "EasyGitJob-1"))
+            .await
+            .expect("prepare");
+        db.mark_process_assigned("1", 4242, Some("12345".to_owned()), Some(1))
+            .await
+            .expect("assign");
+        let non_zero_active = ProcessConfirmation::forged_for_tests(
+            ConfirmedProcessState::TerminatedConfirmed,
+            Some("EasyGitJob-1".to_owned()),
+            Some(4242),
+            Some("12345".to_owned()),
+            Some(1),
+            Some(2),
+            ConfirmationMethod::JobActiveProcessesZero,
+            Vec::new(),
+        );
+        assert!(db
+            .confirm_process_state("1", non_zero_active)
+            .await
+            .is_err());
+        let blocking = ProcessConfirmation::forged_for_tests(
+            ConfirmedProcessState::TerminatedConfirmed,
+            Some("EasyGitJob-1".to_owned()),
+            Some(4242),
+            Some("12345".to_owned()),
+            Some(1),
+            Some(0),
+            ConfirmationMethod::JobActiveProcessesZero,
+            vec![CleanupDiagnostic::new(
+                CleanupDiagnosticKind::JobQueryFailed,
+                "query failed",
+                true,
+            )],
+        );
+        assert!(db.confirm_process_state("1", blocking).await.is_err());
+        db.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn not_created_confirmation_cannot_record_or_resolve_success() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        db.prepare_recovery_entry(new_entry("1", "EasyGitJob-1"))
+            .await
+            .expect("prepare");
+        let not_created = ProcessConfirmation::confirmed_for_tests(
+            ConfirmedProcessState::NotCreated,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ConfirmationMethod::NoProcessCreated,
+            Vec::new(),
+            100,
+        )
+        .expect("not-created confirmation");
+        db.confirm_process_state("1", not_created)
+            .await
+            .expect("confirm not created");
+        assert!(db
+            .record_terminal_outcome("1", OperationOutcome::Succeeded)
+            .await
+            .is_err());
+        db.record_terminal_outcome("1", OperationOutcome::Failed)
+            .await
+            .expect("failed outcome allowed");
+        let loaded = db.load_unresolved_recovery_entries().await.expect("load");
+        assert_eq!(loaded[0].outcome, Some(OperationOutcome::Failed));
+        db.shutdown().await.expect("shutdown");
+    }
+
+    fn recovery_resolution_with(
+        confirmation: ProcessConfirmation,
+        kind: OperationRecoveryKind,
+    ) -> RecoveryResolution {
+        RecoveryResolution {
+            classification: RecoveryClassification::Succeeded,
+            process_confirmation: confirmation,
+            local: Some(LocalRecoveryVerification {
+                operation_id: "legacy".to_owned(),
+                repository_key: "repo-key".to_owned(),
+                kind,
+                baseline_snapshot_hash: "snapshot".to_owned(),
+                observed_snapshot_hash: "observed".to_owned(),
+                head_before: Some("abc".to_owned()),
+                head_after: Some("def".to_owned()),
+                index_before: "idx-before".to_owned(),
+                index_after: "idx-after".to_owned(),
+                worktree_before: "wt-before".to_owned(),
+                worktree_after: "wt-after".to_owned(),
+                selected_paths: Vec::new(),
+                evidence_json: "{}".to_owned(),
+                classification: RecoveryClassification::Succeeded,
+                verified_at: 100,
+            }),
+            remote: None,
+            verified_at: 100,
+        }
+    }
+}
+
+#[cfg(test)]
 mod lifecycle_tests {
     use super::*;
     use crate::infrastructure::database::MIGRATIONS;
@@ -1721,7 +3438,7 @@ mod lifecycle_tests {
         let backups = root.path().join("backups");
         let db = Database::open(&db_path, &backups, MIGRATIONS, StartupMode::FirstLaunch)
             .expect("database open");
-        assert_eq!(db.schema_version(), MIGRATIONS[0].version);
+        assert_eq!(db.schema_version(), migrations::latest_version(MIGRATIONS));
 
         let report = db.shutdown().await.expect("shutdown");
         assert_eq!(report.state, ActorState::Closed);

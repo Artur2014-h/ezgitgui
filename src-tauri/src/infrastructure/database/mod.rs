@@ -1,6 +1,7 @@
 mod actor;
 mod error;
 pub mod migrations;
+mod recovery;
 pub mod repository;
 mod startup;
 mod verify;

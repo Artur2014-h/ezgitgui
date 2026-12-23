@@ -51,8 +51,8 @@ fn is_valid_git_executable(path: &Path) -> bool {
             return false;
         }
     }
-    std::fs::metadata(path)
-        .map(|metadata| metadata.is_file())
+    std::fs::symlink_metadata(path)
+        .map(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
         .unwrap_or(false)
 }
 

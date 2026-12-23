@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::application::app_info::AppInfo;
 use crate::application::diagnostics::DiagnosticService;
 use crate::application::operations::OperationRegistry;
+use crate::application::recovery::RecoveryService;
 use crate::application::settings::SettingsService;
 
 /// Tauri-managed application state. Commands receive application services,
@@ -12,6 +13,7 @@ pub struct AppState {
     pub settings: SettingsService,
     pub diagnostics: DiagnosticService,
     pub operations: Arc<OperationRegistry>,
+    pub recovery: Arc<RecoveryService>,
 }
 
 impl AppState {
@@ -20,12 +22,14 @@ impl AppState {
         settings: SettingsService,
         diagnostics: DiagnosticService,
         operations: Arc<OperationRegistry>,
+        recovery: Arc<RecoveryService>,
     ) -> Self {
         Self {
             info,
             settings,
             diagnostics,
             operations,
+            recovery,
         }
     }
 }

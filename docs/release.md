@@ -91,17 +91,23 @@ Database startup runs before Tauri App creation (S1). If startup fails, the proc
 - a sanitized persistent bootstrap log at `%LOCALAPPDATA%\EasyGit\logs\startup-error.log` when that directory is writable;
 - fallback `%TEMP%\EasyGit\startup-error.log` when the primary log directory cannot be opened.
 
-Each bootstrap line contains `error_code=...` (`STARTUP_PATHS_FAILED`, `STARTUP_RUNTIME_DIRS_FAILED`, `STARTUP_LOGGING_FAILED`, `DB_STARTUP_FAILED`, `TAURI_BUILD_FAILED`), `primary=...` and separate `cleanup[...]` fields. `cleanup` failures are recorded separately from the primary startup error and `cleanup.other` is not dropped. User-facing diagnostic text is sanitized (secrets/absolute paths are redacted). A native Windows error dialog is **not** shown because no additional Windows API feature/dependency was authorized in Stage 4.10; this remains a documented limitation.
+Each bootstrap line contains `error_code=...` (`STARTUP_PATHS_FAILED`, `STARTUP_RUNTIME_DIRS_FAILED`, `STARTUP_LOGGING_FAILED`, `DB_STARTUP_FAILED`, `STARTUP_RECOVERY_JOURNAL_FAILED`, `TAURI_BUILD_FAILED`), `primary=...` and separate `cleanup[...]` fields. `cleanup` failures are recorded separately from the primary startup error and `cleanup.other` is not dropped. User-facing diagnostic text is sanitized (secrets/absolute paths are redacted). A native Windows error dialog is **not** shown because no additional Windows API feature/dependency was authorized in Stage 4.10; this remains a documented limitation.
 
 ## 6. Database backup, recovery, and manual handling
 
 - SQLite runs through the Database Actor with WAL, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=5000`, and `wal_autocheckpoint=1000`.
-- Before migrating an existing valid database version, a verified backup is written to `%LOCALAPPDATA%\EasyGit\backups\easygit.db.bak-*`. Temporary backup files are created exclusively for the current attempt; verified backups survive migration failure.
+- Before migrating an existing valid database version, a verified backup is written to `%LOCALAPPDATA%\EasyGit\backups\easygit.db.bak-*`. Temporary backup files are created exclusively for the current attempt; verified backups survive migration failure. Stage 5.1 adds additive recovery journal migrations v2 (`operation_recovery_journal`) and v3 (`0003_recovery_verification.sql`, process/recovery evidence + SQL invariants; legacy v2 resolved rows converted fail-closed to blocked/unknown), using the existing migration runner and backup flow.
 - `recovery.json`, `recovery.json.tmp`, `data.failed-*`, `data.restore-*`, and `data.corrupt-*` cause fail-closed startup. The database is not opened or changed automatically.
 - Existing zero-byte `easygit.db` and existing non-initialized empty databases are blocked and preserved. Existing databases with valid old schemas migrate with backup; corrupt/too-new databases stop with a safe error.
 - Canonical `easygit.db`, WAL/SHM, published backups, stale temp files, and recovery artifacts are never automatically deleted or restored. Manual recovery/cleanup requires an explicit user decision; the full first-run marker/state machine and recovery UI remain Open.
 
 ## 7. Release verification status
+
+Stage 5.1 Hardening H1–H5 actual verification (2026-12-23):
+
+- Rust only (backend-only hardening; frontend not modified): `cargo fmt --check`, `cargo check --all-targets --features test-support`, `cargo test --features test-support` (**300 unit + 19 integration**), `cargo clippy --all-targets --all-features -- -D warnings`, `cargo clippy --all-targets -- -D warnings` — passed. Frontend checks, Tauri/release build and release smoke were not rerun in H1–H5; current runtime/UNVERIFIED checklist is in `PROGRESS.md`.
+- `NOT RUN`/`UNVERIFIED` in this hardening pass: frontend typecheck/lint/test/build, `npm run tauri build`, release runtime smoke, real crash/restart Job recovery, `KILL_ON_JOB_CLOSE` at abnormal application termination, minimum supported Windows version, fallback `AssignProcessToJobObject` failure path, real Tauri startup with unresolved recovery journal, GCM runtime, browser authentication runtime, hooks runtime, signing runtime, power loss, and kernel crash. Rust unit/integration checks and observation of `PROC_THREAD_ATTRIBUTE_JOB_LIST` only on the current Windows environment are not proof of real crash recovery or of behavior on all supported Windows versions. See the unified Stage 5.1 checklist and Open decisions in `PROGRESS.md`.
+- Integration status: Stage 5.1 H1–H5 is infrastructure hardening only; `DurableLauncher`/`RecoveryService::begin_durable_launch` admission/launch API is not connected to production IPC/write/remote commands and Stage 5.2 has not started. Automatic orphan Job termination at startup remains **OPEN** (current startup policy: bounded inspection, confirmation only with sufficient evidence, otherwise blocked/Unknown; no automatic kill); manual resolution for ambiguous Push/Pull/AliveOutsideJob is mandatory but not implemented.
 
 Stage 4.10 actual verification (2026-12-23):
 

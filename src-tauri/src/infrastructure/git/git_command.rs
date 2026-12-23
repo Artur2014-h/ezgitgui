@@ -7,30 +7,7 @@ use super::error::{GitError, GitErrorKind};
 use super::git_executable::GitExecutable;
 use super::path::RepositoryRoot;
 
-/// Non-Git parent environment variables that Git for Windows may need to find
-/// its binaries and user configuration. All other variables (especially any
-/// `GIT_*` overrides) are deliberately not inherited.
-const SAFE_PARENT_ENV_KEYS: &[&str] = &[
-    "PATH",
-    "SystemRoot",
-    "SystemDrive",
-    "WINDIR",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "HOME",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-];
-
-const REQUIRED_GIT_ENV: &[(&str, &str)] = &[
-    ("GIT_OPTIONAL_LOCKS", "0"),
-    ("GIT_TERMINAL_PROMPT", "0"),
-    ("GIT_PAGER", "cat"),
-];
+use crate::application::git_process::{REQUIRED_GIT_ENV, SAFE_PARENT_ENV_KEYS};
 
 /// Typed, read-only Git command builder. The program is always `git`; callers
 /// cannot supply raw arguments, environment variables, executables or a

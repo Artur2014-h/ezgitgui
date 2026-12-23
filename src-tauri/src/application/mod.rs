@@ -1,8 +1,12 @@
 pub mod app_info;
 pub mod cancellation;
 pub mod changes;
+pub mod csp_rng;
 pub mod diagnostics;
+pub mod durable_launch;
 pub mod git_ports;
+pub mod git_process;
 pub mod operations;
 pub mod ports;
+pub mod recovery;
 pub mod settings;
