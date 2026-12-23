@@ -1,0 +1,115 @@
+# ezgitgui — Release and Operations Guide
+
+This document describes the **verified mechanics** of the current Windows/Tauri build and the remaining release decisions that are still **Open**. It does not by itself establish production readiness.
+
+## 1. Scope and release decisions
+
+Current application metadata comes from `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`:
+
+- product name: `EasyGit`
+- version: `0.1.0`
+- identifier: `com.easygit.app` (legacy draft identifier; final decision is Open)
+- data directory at runtime: `%LOCALAPPDATA%\EasyGit`
+- database file: `%LOCALAPPDATA%\EasyGit\data\easygit.db`
+
+The following decisions remain **Open** and must not be treated as approved release policy:
+
+- package manager (`npm` is used by the current draft, lockfiles are present)
+- final application identifier and data path/database name
+- license
+- minimum supported Windows, Rust, Node.js, Git, and WebView2 versions
+- signing certificate/publisher/timestamp policy
+- updater/update channel policy
+- WebView2 installer/offline provisioning policy (`bundle.windows` is not configured)
+- toolchain pinning beyond the currently observed workspace versions
+
+## 2. Requirements for a release build
+
+Observed workspace tool versions during Stage 4.10 (not an approved minimum-version policy):
+
+- Windows 10/11 x64
+- Rust/Cargo `1.100.1`
+- Node.js `26.15.0`, npm `11.21.3`
+- Git `2.56.1.windows.2` (required for Git Changes; not required for app bootstrap/settings)
+- Tauri 2 CLI and WebView2 runtime supplied by the platform or installer policy
+
+`Cargo.toml` declares `rust-version = "1.92"` as package metadata; the approved minimum supported versions remain Open.
+
+Install frontend dependencies using the selected package manager. With the current draft `npm` and lockfile:
+
+```powershell
+npm ci
+```
+
+Do not commit signing secrets or credentials. No signing/updater workflow is configured.
+
+## 3. Build commands
+
+Frontend verification:
+
+```powershell
+npm run typecheck
+npm run lint
+npm run test
+npm run build
+```
+
+Rust verification:
+
+```powershell
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets --features test-support
+cargo test --manifest-path src-tauri/Cargo.toml --features test-support
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+```
+
+Tauri production/release build (runs `beforeBuildCommand: npm run build` and embeds `frontendDist: ../dist`):
+
+```powershell
+npm run tauri build
+```
+
+Release profile intentionally preserves `panic = "unwind"`; Worker/Observer panic containment relies on unwind semantics. LTO, stripping, signing, and installer/WebView2 policy changes require explicit decisions.
+
+Release artifacts are produced under `src-tauri/target/release/bundle/` (MSI/NSIS for the current `targets: "all"` configuration on Windows) and the release executable under `src-tauri/target/release/`. `dist/` is only the frontend production bundle, not a Tauri installer.
+
+## 4. Windows installation and runtime prerequisites
+
+- The application uses WebView2. The repository does not yet configure a `bundle.windows` installation policy; Tauri defaults and offline behavior must be verified for the chosen release policy.
+- SQLite stores setting/application data under `%LOCALAPPDATA%\EasyGit`. Ensure the standard user can read/write that directory; restricted rights behavior should be tested on an isolated VM.
+- Git Changes require a working Git executable. Resolution order is:
+  1. approved well-known Git for Windows locations under `ProgramFiles`, `ProgramFiles(x86)`, and `LOCALAPPDATA\Programs`;
+  2. absolute entries of inherited `PATH` in order.
+  Only regular executable files are accepted; `.cmd`/`.bat` and relative paths are rejected. There is no UI/config setting for a custom executable path in Stage 4.10.
+- If Git is absent or cannot be resolved, application startup and settings remain available; Changes reports the localized safe error with code `GIT_EXECUTABLE_NOT_FOUND` and does not expose `PATH` or absolute executable paths.
+
+## 5. Startup failures and diagnostics
+
+Database startup runs before Tauri App creation (S1). If startup fails, the process exits with code `1` without creating a Tauri window. Early failures are written to:
+
+- Windows debugger via `OutputDebugStringW`;
+- a sanitized persistent bootstrap log at `%LOCALAPPDATA%\EasyGit\logs\startup-error.log` when that directory is writable;
+- fallback `%TEMP%\EasyGit\startup-error.log` when the primary log directory cannot be opened.
+
+Each bootstrap line contains `error_code=...` (`STARTUP_PATHS_FAILED`, `STARTUP_RUNTIME_DIRS_FAILED`, `STARTUP_LOGGING_FAILED`, `DB_STARTUP_FAILED`, `TAURI_BUILD_FAILED`), `primary=...` and separate `cleanup[...]` fields. `cleanup` failures are recorded separately from the primary startup error and `cleanup.other` is not dropped. User-facing diagnostic text is sanitized (secrets/absolute paths are redacted). A native Windows error dialog is **not** shown because no additional Windows API feature/dependency was authorized in Stage 4.10; this remains a documented limitation.
+
+## 6. Database backup, recovery, and manual handling
+
+- SQLite runs through the Database Actor with WAL, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=5000`, and `wal_autocheckpoint=1000`.
+- Before migrating an existing valid database version, a verified backup is written to `%LOCALAPPDATA%\EasyGit\backups\easygit.db.bak-*`. Temporary backup files are created exclusively for the current attempt; verified backups survive migration failure.
+- `recovery.json`, `recovery.json.tmp`, `data.failed-*`, `data.restore-*`, and `data.corrupt-*` cause fail-closed startup. The database is not opened or changed automatically.
+- Existing zero-byte `easygit.db` and existing non-initialized empty databases are blocked and preserved. Existing databases with valid old schemas migrate with backup; corrupt/too-new databases stop with a safe error.
+- Canonical `easygit.db`, WAL/SHM, published backups, stale temp files, and recovery artifacts are never automatically deleted or restored. Manual recovery/cleanup requires an explicit user decision; the full first-run marker/state machine and recovery UI remain Open.
+
+## 7. Release verification status
+
+Stage 4.10 actual verification (2026-12-23):
+
+- Rust: `cargo fmt --check`, `cargo test --features test-support` (240 unit + 19 integration), `cargo clippy --all-targets --all-features -- -D warnings`, `cargo clippy --all-targets -- -D warnings` — passed.
+- Frontend: `npm run typecheck`, `npm run lint`, `npm run test` (16 files / 119 tests), `npm run build` — passed.
+- Release build: `npm run tauri build` — passed; produced `src-tauri/target/release/easygit.exe` (13,270,528 bytes), `bundle/msi/EasyGit_0.1.0_x64_en-US.msi` (4,878,336 bytes), `bundle/nsis/EasyGit_0.1.0_x64-setup.exe` (3,399,729 bytes). Tauri emitted a non-blocking warning for the existing Open `com.easygit.app` identifier; Rust release compilation succeeded without warnings.
+- Release runtime smoke with isolated temporary `LOCALAPPDATA`: first launch stayed running, created `EasyGit\data\easygit.db` (4096 bytes) plus WAL/SHM and a rolling log file, and exited `0` after graceful window close; with `EasyGit\recovery.json` the process exited `1`, did not create `data`, preserved the marker, and wrote sanitized `logs\startup-error.log`; with an existing zero-byte `EasyGit\data\easygit.db` plus WAL/SHM sentinels the process exited `1`, preserved DB bytes (0) and WAL/SHM, and wrote sanitized bootstrap diagnostics. Isolated temp data was removed afterward.
+- `NOT VERIFIED`: clean Windows 10/11 VM installation/upgrade/uninstall of MSI/NSIS, signing/Authenticode, updater, WebView2 offline provisioning, native error dialog, Playwright/tauri-driver E2E, production behavior under permission-denied/corrupt-disk conditions beyond unit tests.
+- Open release decisions remain Open: package manager, final identifier/data path/DB name, license, minimum versions, signing/updater/WebView2 policy, toolchain pinning.
+
+A successful frontend build or `npm run tauri build` is not equivalent to verified clean-VM installation, signing, updater behavior, or production readiness.

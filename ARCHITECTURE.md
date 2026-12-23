@@ -1,6 +1,6 @@
 # ezgitgui — Architecture
 
-> Статус: архитектура Stage 0 утверждена; **Documentation reconciliation — completed; final consistency audit passed (2026-12-22).** **Stage 1 — Backend Foundation completed; Stage 2 — IPC Contracts, Events & Diagnostics completed; Stage 3 — React Frontend completed; Stage 4 — Changes and Diff: 4.0 Architecture Freeze, 4.1 Domain, 4.2 Git Infrastructure Foundations, 4.3 Git Status & Diff Parsing, 4.4 Git Changes Integration, 4.5 Operation Management, IPC & Error Mapping, 4.6 React Frontend Changes UI, 4.7 Git Changes Frontend Performance Optimization (authorized frontend-only scope), 4.7.1 Tauri Event Integration Fix, 4.7.2 Independent Scrolling for Changes Panels and 4.8 Integration, Quality & Security Hardening completed; Git write operations and subsequent stages not started.** Stage 4.8 checks documented in `PROGRESS.md`: Rust fmt/check/test (207 unit + 19 integration)/clippy passed; frontend typecheck/lint/test (16 files / 119 tests)/build passed; real `npm run tauri dev` WebView runtime smoke performed via isolated temporary app data without adding dependencies; full Tauri/release production build and production launch remain unverified. Файлы ADR в репозитории отсутствуют; статусы решений сведены в §10.
+> Статус: архитектура Stage 0 утверждена; **Documentation reconciliation — completed; final consistency audit passed (2026-12-22).** **Stage 1 — Backend Foundation completed; Stage 2 — IPC Contracts, Events & Diagnostics completed; Stage 3 — React Frontend completed; Stage 4 — Changes and Diff: 4.0 Architecture Freeze, 4.1 Domain, 4.2 Git Infrastructure Foundations, 4.3 Git Status & Diff Parsing, 4.4 Git Changes Integration, 4.5 Operation Management, IPC & Error Mapping, 4.6 React Frontend Changes UI, 4.7 Git Changes Frontend Performance Optimization (authorized frontend-only scope), 4.7.1 Tauri Event Integration Fix, 4.7.2 Independent Scrolling for Changes Panels, 4.8 Integration, Quality & Security Hardening and 4.10 Production Blockers Remediation completed; Git write operations and subsequent stages not started.** Stage 4.10 details, actual checks and `NOT VERIFIED` items are recorded in `PROGRESS.md` and `docs/release.md`. Файлы ADR в репозитории отсутствуют; статусы решений сведены в §10.
 
 Обозначения статусов:
 
@@ -66,11 +66,11 @@
 - Числовые параметры запросов и иные параметры DB Actor, кроме подтверждённых `busy_timeout=5000`, `wal_autocheckpoint=1000`, ordinary queue capacity `256`, shutdown ACK `5s` и overall deadline `10s`, остаются **Open**.
 - Точный порядок checkpoint и close зафиксирован в реализации Stage 1 (checkpoint → close); дополнительные диагностические проверки `quick_check`/`integrity_check` сверх startup и backup-верификации остаются **Open**.
 - Точный формат и lifecycle first-run marker, точные состояния и переходы first-run state machine, правила автоматического продолжения — **Open**.
-- Lifecycle recovery-артефактов, включая поведение и обработку `recovery.json` и `recovery.json.tmp`, а также обработку каталогов `data.failed-*`, `data.restore-*` и `data.corrupt-*`, — **Open**.
+- Lifecycle recovery-артефактов, включая поведение и обработку `recovery.json` и `recovery.json.tmp`, а также обработку каталогов `data.failed-*`, `data.restore-*` и `data.corrupt-*`, — **Open**; в Stage 4.10 реализовано только безопасное fail-closed обнаружение и блокирование запуска без открытия/изменения БД. Recovery UI/процедуры замены каталогов/quarantine не реализованы.
 - Правила quarantine и его политика — **Open**.
 - Recovery UI, ручная процедура восстановления и процедура замены каталогов — **Open**.
 - Backup retention policy, политика backup для fresh DB, дополнительные проверки backup и конкретные механизмы защиты от конфликтов имён и гонок — **Open**.
-- **Stage 1 Backend Foundation завершён (в рамках Stage 1):** слои Domain/Application/Infrastructure/Errors/Logging и Database Actor lifecycle реализованы и проверены; first-run marker/state machine, recovery UI/quarantine, backup retention/дополнительные проверки, `TransactionBehavior`, точные поля схемы (`path_key`), frontend/Stage 3+ остаются **Open/Proposed** вне выполненного объёма.
+- **Stage 1 Backend Foundation завершён (в рамках Stage 1):** слои Domain/Application/Infrastructure/Errors/Logging и Database Actor lifecycle реализованы и проверены; first-run marker/state machine, recovery UI/quarantine, backup retention/дополнительные проверки, `TransactionBehavior`, точные поля схемы (`path_key`), frontend/Stage 3+ остаются **Open/Proposed** вне выполненного объёма. **Stage 4.10** дополнительно реализовал fail-closed обнаружение всех recovery-артефактов, блокирование zero-byte существующей БД до `Connection::open`, `StartupMode::FirstLaunch` только для fresh migration, exclusive backup temp/ownership и separated cleanup errors, early startup diagnostics (`OutputDebugStringW` + sanitized bootstrap log) и deterministic Git executable discovery; first-run marker/state machine и recovery UI по-прежнему не реализованы и остаются **Open**.
 - Точные детали migration runner сверх перечисленного выше — **Open**.
 
 ### Текущие ограничения Single-Instance Guard
@@ -108,14 +108,18 @@ src-tauri/src/
     codes.rs             // stable codes
     diagnostic.rs        // internal DiagnosticContext (not serialized)
   logging/
-    mod.rs               // tracing init, request id helper
+    mod.rs               // tracing init (reports file-sink/subscriber errors)
     diagnostics.rs       // OutputDebugStringW critical fallback
+    early.rs             // sanitized persistent startup bootstrap diagnostics
   infrastructure/
     database/
       actor.rs           // Worker + Observer + Admission Gate + Shutdown Attempt
       migrations.rs, verify.rs, startup.rs, error.rs, repository.rs
     filesystem/
       paths.rs
+    git/
+      git_executable.rs  // deterministic Git executable discovery
+      git_command.rs, runner.rs, adapter.rs, ...
   single_instance.rs     // unchanged approved Guard
 ```
 
@@ -200,7 +204,7 @@ src-tauri/src/
 
 ### Stage 4 — Changes and Diff: Architecture Freeze (4.0)
 
-**Статус:** архитектура Stage 4 утверждена пользователем и зафиксирована в подэтапе 4.0. Реализованы 4.1 Domain, 4.2 Git Infrastructure Foundations, 4.3 Git Status & Diff Parsing, 4.4 Git Changes Integration, 4.5 Operation Management, IPC & Error Mapping, 4.6 React Frontend Changes UI, 4.7 Git Changes Frontend Performance Optimization (разрешённый frontend-only объём), 4.7.1 Tauri Event Integration Fix (имена событий и исследование гонок/путей), 4.7.2 Independent Scrolling for Changes Panels (frontend layout) и 4.8 Integration, Quality & Security Hardening (логика sanitizer/lifecycle/quality и документация без изменения защищённых компонентов); Git write-операции и последующие этапы не начинались. Database Actor, Single-Instance Guard, существующие Settings/AppInfo contracts, Stage 0–3 поведение, Git-команды/флаги и Cargo/package dependencies не изменяются в Stage 4.8.
+**Статус:** архитектура Stage 4 утверждена пользователем и зафиксирована в подэтапе 4.0. Реализованы 4.1 Domain, 4.2 Git Infrastructure Foundations, 4.3 Git Status & Diff Parsing, 4.4 Git Changes Integration, 4.5 Operation Management, IPC & Error Mapping, 4.6 React Frontend Changes UI, 4.7 Git Changes Frontend Performance Optimization (разрешённый frontend-only объём), 4.7.1 Tauri Event Integration Fix (имена событий и исследование гонок/путей), 4.7.2 Independent Scrolling for Changes Panels (frontend layout), 4.8 Integration, Quality & Security Hardening (логика sanitizer/lifecycle/quality и документация без изменения защищённых компонентов) и 4.10 Production Blockers Remediation (F-01–F-04/F-06 и разрешённый объём F-05); Git write-операции и последующие этапы не начинались. В Stage 4.10 защищённые инварианты Database Actor shutdown/lifecycle, SQLite WAL/настройки/схема, Single-Instance Guard, типизированные Git args/flags/env и operation shutdown сохранены; новые зависимости/Windows features не добавлялись.
 
 #### Границы слоёв и владение
 
@@ -307,7 +311,7 @@ src-tauri/src/
 | **4.6 React Frontend** | **Выполнено:** `ChangesPage`/`ChangesFileList`/`DiffViewer`, `changesModel`/`diffModel`, Changes UI в AppShell/i18n/styles, TanStack Query cache status/diff, `useGitOperation` integration, stale/race protection, cancel/retry, ручной ввод repositoryPath, custom windowed-рендер больших diff, i18n/theme/a11y tests | 4.5, Stage 3 frontend | Vitest: services/guards, hooks/cancel/stale, UI loading/error/rename/binary/empty/too-large, i18n/theme, AppShell nav, CSS token check | UI работает с IPC, не запускает Git, не показывает stderr/absolute paths, все строки i18n, тесты проходят |
 | **4.7 Integration & Quality** | Temp-Git integration tests, security review, документация, `PROGRESS.md`, доступные проверки; исправление дефектов | 4.1–4.6 | Rust integration (temp repo), frontend integration, security/limit tests, audit flag/env/path | Все доступные проверки выполнены и зафиксированы честно; документация соответствует коду; Stage 5 не начат |
 
-**4.6 выполнено; разрешённый frontend-only объём Stage 4.7 (Git Changes Frontend Performance Optimization), Stage 4.7.1 (Tauri Event Integration Fix), Stage 4.7.2 (Independent Scrolling for Changes Panels) и Stage 4.8 Integration, Quality & Security Hardening также выполнены (см. ниже). Git write-операции и последующие этапы — только после отдельного разрешения пользователя.**
+**4.6 выполнено; разрешённый frontend-only объём Stage 4.7 (Git Changes Frontend Performance Optimization), Stage 4.7.1 (Tauri Event Integration Fix), Stage 4.7.2 (Independent Scrolling for Changes Panels), Stage 4.8 Integration, Quality & Security Hardening и Stage 4.10 Production Blockers Remediation также выполнены (см. ниже). Git write-операции и последующие этапы — только после отдельного разрешения пользователя.**
 
 #### Реализация Stage 4.2 — Git Infrastructure Foundations
 
@@ -395,6 +399,15 @@ src-tauri/src/
 - **T4 — Quality hardening:** `aria-label` diff-панели использует `changes.diff.panelLabel` при отсутствии выбранного файла; DiffViewer строки/ячейки помещены в `role="table"` (`role="rowgroup"` в virtual window); `ChangesFileList` удаляет heights исчезнувших файлов без сброса scroll/лишних re-render; `GitRunner` запускает timeout budget до spawn/reader setup (ограничение блокирующего OS spawn задокументировано); benign cancellation outcomes (`GIT_CANCELLED`, `OPERATION_ALREADY_FINISHED`, `OPERATION_NOT_FOUND`) логируются debug в application/commands/runner (реальные ошибки и cleanup остаются warn/error); `RepositoryRoot` `.git` marker threat model задокументирован без изменения проверок; performance notes (clone snapshot под mutex, DTO copies, sync get/cancel handlers, event emit под mutex) оставлены без рефакторинга и оценены по dev runtime логам как низколатентные (не production benchmark).
 - **T5 — Documentation:** синхронизированы `ARCHITECTURE.md`, `ROADMAP.md`, `PROJECT_CONTEXT.md`, `README.md`, `AGENTS.md`, `docs/ipc-contracts.md`, `docs/security.md`, `PROGRESS.md`, `CHANGELOG.md`; исправлены порядок 4.7/4.7.1/4.7.2, устаревший статус Stage 1 в ROADMAP, путь ts-rs, перечень `deny_unknown_fields`, дубли раздела Events.
 - **Проверки:** `cargo fmt --check`, `cargo check --all-targets --features test-support`, `cargo test --features test-support` (**207 unit + 19 integration**), `cargo clippy --all-targets --all-features -- -D warnings` — passed; `npm run typecheck`, `npm run lint`, `npm run test` (**16 files / 119 tests**), `npm run build` — passed. Commit/push не выполнялись; Stage 5 не начат.
+
+#### Реализация Stage 4.10 — Production Blockers Remediation (F-01–F-06)
+
+- **F-01 Recovery fail-closed:** `infrastructure/database/startup.rs` проверяет `recovery.json`, `recovery.json.tmp`, `data.failed-*`, `data.restore-*`, `data.corrupt-*` через symlink metadata без следования и блокирует запуск до открытия БД с `DB_RECOVERY_REQUIRED`; `NotFound` отличается от прочих ошибок metadata/read_dir/access, ошибки доступа fail-closed; symlink/reparse layout paths (`EasyGit` root, `data`, `backups`, `easygit.db`) отклоняются без следования; recovery-артефакты и canonical DB/WAL/SHM не изменяются. Recovery UI/процедуры и first-run marker/state machine не реализовывались и остаются **Open**.
+- **F-02 Zero-byte DB / fresh gate:** существующий zero-byte `easygit.db` блокируется до `Connection::open` (`DB_UNSUPPORTED_LAYOUT`) и сохраняется byte-for-byte; существующая ненулевая, но неинициализированная/пустая, повреждённая или too-new БД отклоняется без изменения; fresh-миграция разрешена только для `StartupMode::FirstLaunch` (после успешной startup inspection); валидная старая схема проходит проверку schema version и pre-configuration integrity, затем backup и миграцию.
+- **F-03 Early startup diagnostics:** `logging/early.rs` пишет `error_code`/`primary`/`cleanup` в Windows debugger (`OutputDebugStringW`) и sanitized persistent bootstrap log `logs/startup-error.log` (fallback `%TEMP%\EasyGit\startup-error.log`); `app/lifecycle.rs` сообщает ошибки AppPaths, runtime dirs, logging init, DB startup, Tauri build и cleanup; `logging::init` возвращает `LoggingInit { guard, file_sink_error }` без `.ok()`-скрытия; primary и cleanup ошибки (включая `cleanup.other` и `DbError::BackupFailed.cleanup_failures`) логируются раздельно; sanitizer применяется до записи. Native Windows error dialog не добавлен: он потребовал бы нового Windows API feature/FFI/dependency сверх разрешённого объёма; ограничение документировано.
+- **F-04 Backup temp/ownership:** `migrations.rs` резервирует temp эксклюзивно через `OpenOptions::create_new(true)` с retry на `AlreadyExists` и уникальными именами; existing final backup не перезаписывается; cleanup удаляет только temp текущей попытки; ошибки cleanup возвращаются отдельно (`DbError::BackupFailed { message, cleanup_failures }`); stale temp и verified backup сохраняются.
+- **F-05 Production/release process:** добавлен `panic = "unwind"` в `[profile.release]` (Worker/Observer panic containment), создан `docs/release.md` с фактическими командами, наблюдаемыми версиями инструментов, Open-решениями и ограничениями; package manager/app identifier/data path/DB name/лицензия/min OS/signing/updater/WebView2/toolchain pinning не выбирались самостоятельно. Release build/runtime verification results фиксируются в `PROGRESS.md`.
+- **F-06 Git executable discovery:** добавлен typed resolver `infrastructure/git/git_executable.rs`: well-known Windows Git locations (`ProgramFiles`, `ProgramFiles(x86)`, `LOCALAPPDATA\Programs`) → только абсолютные `PATH` entries; пустые/относительные entries, directories, `.cmd`/`.bat` отклоняются; canonical absolute path передаётся в `GitCommand::prepare`/`GitRunner::run` как `Command::new(executable)`; поддерживаются spaces/Unicode; при отсутствии — безопасный `GIT_EXECUTABLE_NOT_FOUND` без путей/`PATH`; shell/`where.exe`/PowerShell/cmd/registry/disk scan не используются. Флаги, controlled environment, timeout/cancellation/cleanup не изменялись. Custom executable setting отсутствует (не выдумывался).
 
 ---
 

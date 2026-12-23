@@ -206,6 +206,7 @@ pub(crate) fn acquire() -> AcquireResult {
     acquire_with::<WindowsPlatform>(PRODUCTION_MUTEX_NAME)
 }
 
+#[cfg(feature = "test-support")]
 pub(crate) fn acquire_named(name: &str) -> AcquireResult {
     acquire_with::<WindowsPlatform>(name)
 }

@@ -94,6 +94,10 @@ Stage 4.5 finalizes the stable public Git/operation codes, superseding the earli
 - `DbError::Io` → `Io` / `DB_IO_ERROR`
 - SQLite / operation failures → `Database` / `DB_ERROR`
 - Schema/migration/corruption/backup/startup-blocked errors keep their specific stable codes.
+- `DB_RECOVERY_REQUIRED` — fail-closed startup when `recovery.json`, `recovery.json.tmp`, or any `data.failed-*`/`data.restore-*`/`data.corrupt-*` entry is present or cannot be reliably inspected; no file is changed.
+- `DB_UNSUPPORTED_LAYOUT` — invalid layout, existing zero-byte `easygit.db`, symlink/reparse/non-regular/non-directory layout; no automatic initialization or file removal is performed. Existing nonzero non-initialized/corrupt/too-new databases fail through the schema/migration/corruption error codes.
+- `DB_FIRST_RUN_BLOCKED` — missing database next to existing data or first-run evidence that prevents safe creation of a new database; existing files are preserved.
+- `DB_BACKUP_FAILED` — backup creation/publication failed; public message stays generic and cleanup failures are retained separately in diagnostics.
 
 Raw `rusqlite::Error`, I/O errors, filesystem paths, SQL text and stack traces must never be placed into `AppError.message` or `details` automatically.
 
@@ -102,7 +106,7 @@ Raw `rusqlite::Error`, I/O errors, filesystem paths, SQL text and stack traces m
 - Internal `ChangesError` is mapped to `AppError` in `application::git_ports`; stderr, raw command lines, absolute paths, raw Git output, file content, environment variables, secrets, stack traces and raw cleanup/system messages remain in Rust diagnostics only.
 - `RepositoryNotFound` → `NotFound` / `GIT_REPOSITORY_NOT_FOUND`; invalid repository path/repository → `Validation` / `GIT_REPOSITORY_INVALID`.
 - Invalid/escaping/non-regular/symlink/reparse path → `Validation` / `GIT_PATH_INVALID`; invalid UTF-8 filename → `Validation` / `GIT_UNSUPPORTED_ENCODING`.
-- Missing executable → `Unavailable` / `GIT_EXECUTABLE_NOT_FOUND`; non-zero Git exit/spawn/stream/process failures → `Internal` / `GIT_EXECUTION_FAILED`; file read/changed/untracked shutdown conditions map to `Io`/`Conflict`/`Unavailable` with `GIT_EXECUTION_FAILED`.
+- Missing executable → `Unavailable` / `GIT_EXECUTABLE_NOT_FOUND`; Git executable discovery uses approved well-known Windows installation locations followed by absolute PATH entries only (regular `.exe`/executable file; relative/empty PATH entries, directories, `.cmd` and `.bat` are rejected; no shell/where/PowerShell/cmd invocation); the resolved absolute executable is passed to `Command::new`. Non-zero Git exit/spawn/stream/process failures → `Internal` / `GIT_EXECUTION_FAILED`; file read/changed/untracked shutdown conditions map to `Io`/`Conflict`/`Unavailable` with `GIT_EXECUTION_FAILED`.
 - Timeout → `Unavailable` / `GIT_TIMEOUT` (`retryable: true`); cancellation → `Unavailable` / `GIT_CANCELLED`; too many operations → `Unavailable` / `TOO_MANY_OPERATIONS` (`retryable: true`).
 - Status/diff parse failures and invalid status/diff results → `Internal` / `GIT_OUTPUT_INVALID`; output/file/diff limits → `Validation` / `GIT_DIFF_TOO_LARGE` or `GIT_FILE_TOO_LARGE`; partial output is never success.
 - Unknown/expired operationId → `NotFound` / `OPERATION_NOT_FOUND`; cancel terminal operation → `Conflict` / `OPERATION_ALREADY_FINISHED`; invalid operationId/request → `Validation` / `VALIDATION_ERROR`; result storage budget failure/internal failure → `Internal` / `INTERNAL_ERROR`.

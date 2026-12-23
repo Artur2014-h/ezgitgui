@@ -19,9 +19,16 @@ pub enum StartupMode {
 /// opened while a recovery or layout condition is unresolved.
 pub fn inspect(paths: &AppPaths) -> Result<StartupMode, DbError> {
     let root = paths.root();
-    let Some(root_metadata) = metadata_if_present(root)? else {
+    let Some(root_metadata) = symlink_metadata_if_present(root)? else {
         return Ok(StartupMode::FirstLaunch);
     };
+    if root_metadata.file_type().is_symlink() {
+        return Err(blocked(
+            codes::DB_UNSUPPORTED_LAYOUT,
+            "The EasyGit data path is a symbolic link or reparse point. No files were changed.",
+            vec!["%LOCALAPPDATA%\\EasyGit".to_owned()],
+        ));
+    }
     if !root_metadata.is_dir() {
         return Err(blocked(
             codes::DB_UNSUPPORTED_LAYOUT,
@@ -51,7 +58,7 @@ pub fn inspect(paths: &AppPaths) -> Result<StartupMode, DbError> {
         return Err(recovery_blocked(recovery_artifacts));
     }
 
-    if metadata_if_present(paths.data_dir())?.is_some() {
+    if symlink_metadata_if_present(paths.data_dir())?.is_some() {
         return inspect_existing(paths);
     }
 
@@ -67,7 +74,10 @@ pub fn inspect(paths: &AppPaths) -> Result<StartupMode, DbError> {
     }
     for name in &root_entries {
         match name.as_str() {
-            "logs" if root.join("logs").is_dir() => {}
+            "logs" => match symlink_metadata_if_present(&root.join("logs"))? {
+                Some(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {}
+                _ => evidence.push(name.clone()),
+            },
             "backups" => {}
             _ => evidence.push(name.clone()),
         }
@@ -88,13 +98,20 @@ pub fn inspect(paths: &AppPaths) -> Result<StartupMode, DbError> {
 
 fn inspect_existing(paths: &AppPaths) -> Result<StartupMode, DbError> {
     let data_dir = paths.data_dir();
-    let Some(data_metadata) = metadata_if_present(data_dir)? else {
+    let Some(data_metadata) = symlink_metadata_if_present(data_dir)? else {
         return Err(blocked(
             codes::DB_UNSUPPORTED_LAYOUT,
             "The data path disappeared during startup inspection. No files were changed.",
             vec!["data".to_owned()],
         ));
     };
+    if data_metadata.file_type().is_symlink() {
+        return Err(blocked(
+            codes::DB_UNSUPPORTED_LAYOUT,
+            "The data path is a symbolic link or reparse point. No files were changed.",
+            vec!["data".to_owned()],
+        ));
+    }
     if !data_metadata.is_dir() {
         return Err(blocked(
             codes::DB_UNSUPPORTED_LAYOUT,
@@ -117,14 +134,14 @@ fn inspect_existing(paths: &AppPaths) -> Result<StartupMode, DbError> {
         ));
     }
 
-    let Some(db_metadata) = metadata_if_present(paths.db_path())? else {
+    let Some(db_metadata) = symlink_metadata_if_present(paths.db_path())? else {
         return Err(blocked(
             codes::DB_FIRST_RUN_BLOCKED,
             "The data directory exists but easygit.db is missing. A new database will not be created automatically.",
             vec!["data/ (without easygit.db)".to_owned()],
         ));
     };
-    if !db_metadata.is_file() {
+    if db_metadata.file_type().is_symlink() || !db_metadata.is_file() {
         return Err(blocked(
             codes::DB_UNSUPPORTED_LAYOUT,
             "The database path exists but is not a regular file. No files were changed.",
@@ -147,14 +164,6 @@ fn inspect_existing(paths: &AppPaths) -> Result<StartupMode, DbError> {
     }
 
     Ok(StartupMode::Existing)
-}
-
-fn metadata_if_present(path: &Path) -> Result<Option<Metadata>, DbError> {
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(DbError::Io(error)),
-    }
 }
 
 fn symlink_metadata_if_present(path: &Path) -> Result<Option<Metadata>, DbError> {
@@ -346,6 +355,28 @@ mod tests {
         let bad_root = PathBuf::from("bad\0root");
         let paths = AppPaths::from_root(bad_root);
         assert!(matches!(inspect(&paths), Err(DbError::Io(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symlink_database_file_blocks_when_platform_permits_creation() {
+        let root = tempfile::tempdir().expect("tempdir");
+        setup(root.path(), None);
+        let data = root.path().join("data");
+        fs::create_dir_all(&data).expect("data");
+        let target = root.path().join("target.db");
+        fs::write(&target, b"database-bytes").expect("target");
+        let link = data.join("easygit.db");
+        if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
+            eprintln!("skipping symlink db test: symlink unavailable: {error}");
+            return;
+        }
+        let paths = AppPaths::from_root(root.path());
+        assert_blocked(inspect(&paths), codes::DB_UNSUPPORTED_LAYOUT);
+        assert_eq!(
+            fs::read(&target).expect("target preserved"),
+            b"database-bytes"
+        );
     }
 
     #[test]

@@ -19,10 +19,7 @@ impl GitExecutable {
         well_known: impl IntoIterator<Item = PathBuf>,
         path_env: Option<&OsStr>,
     ) -> Result<Self, GitExecutableError> {
-        for candidate in well_known
-            .into_iter()
-            .chain(path_git_candidates(path_env).into_iter())
-        {
+        for candidate in well_known.into_iter().chain(path_git_candidates(path_env)) {
             if is_valid_git_executable(&candidate) {
                 return Ok(Self(candidate));
             }
@@ -160,6 +157,28 @@ mod tests {
             GitExecutable::resolve_from_candidates(Vec::new(), Some(OsStr::new(&path_env)))
                 .expect("resolve unicode path");
         assert_eq!(resolved.as_path(), expected);
+    }
+
+    #[test]
+    fn well_known_installation_order_prefers_cmd_then_bin() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut candidates = Vec::new();
+        push_git_installation_candidates(&mut candidates, root.path().to_path_buf());
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(
+            candidates[0],
+            root.path().join("Git").join("cmd").join(executable_name())
+        );
+        assert_eq!(
+            candidates[1],
+            root.path().join("Git").join("bin").join(executable_name())
+        );
+        push_git_installation_candidates(&mut candidates, PathBuf::from("relative"));
+        assert_eq!(
+            candidates.len(),
+            2,
+            "relative installation roots must be ignored"
+        );
     }
 
     #[test]

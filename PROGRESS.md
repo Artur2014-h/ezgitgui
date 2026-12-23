@@ -1,6 +1,6 @@
 # ezgitgui — Progress
 
-> Примечание: разделы ниже по этапам являются историческими снимками на момент выполнения соответствующего этапа (включая старые счётчики тестов и временные статусы). Актуальное состояние и последние проверки — в верхнем/последнем разделе Stage 4.8 и в `PROJECT_CONTEXT.md`; исторические счётчики не переписывались.
+> Примечание: разделы ниже по этапам являются историческими снимками на момент выполнения соответствующего этапа (включая старые счётчики тестов и временные статусы). Актуальное состояние и последние проверки — в последнем разделе Stage 4.10 и в `PROJECT_CONTEXT.md`; исторические счётчики не переписывались.
 
 ## Stage 0 — Architecture Reconciliation — Completed (Stage 0–1 scope)
 
@@ -229,7 +229,7 @@ Stage 4.2 — Git Infrastructure Foundations — только после отд�
 
 #### Реализовано
 
-- **`GitCommand`:** только `std::process::Command::new("git")`, без shell; typed `status`/`diff` construction; `RepositoryRoot` cwd; `--literal-pathspecs`, `-c core.fsmonitor=false`, `-c status.renames=true` для status; `--no-ext-diff`, `--no-textconv`, `--no-color`, `--find-renames`, `--unified=3`, optional `--cached`, `--` перед пользовательскими `RepoPath` для diff; `env_clear` + allowlist безопасных parent vars + `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`; untracked diff и одинаковый old/new path отклоняются на этапе configuration.
+- **`GitCommand` (исторический снимок Stage 4.1; с Stage 4.10 используется resolved absolute executable):** только `std::process::Command::new(...)`, без shell; typed `status`/`diff` construction; `RepositoryRoot` cwd; `--literal-pathspecs`, `-c core.fsmonitor=false`, `-c status.renames=true` для status; `--no-ext-diff`, `--no-textconv`, `--no-color`, `--find-renames`, `--unified=3`, optional `--cached`, `--` перед пользовательскими `RepoPath` для diff; `env_clear` + allowlist безопасных parent vars + `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`; untracked diff и одинаковый old/new path отклоняются на этапе configuration.
 - **`RepositoryRoot` / path:** проверка существующего каталога, canonicalize root, `.git` marker, лексический join для отсутствующих путей и `resolve_existing_within_repository` с canonical containment (symlink escape → `PathInvalid`).
 - **Runner:** `GitRunner::run` исполняет только `GitCommand`; параллельные stdout/stderr reader threads; ограничение памяти во время чтения (chunk 8 KiB, лимит проверяется до append); `RunOptions` с timeout/stdout/stderr/cancellation; polling `try_wait`; timeout/cancel/limit/read error инициируют termination; `kill` + bounded wait (`PROCESS_CLEANUP_TIMEOUT = 1s`, утверждён в 4.3); reader threads join с bounded ожиданием; cleanup errors сохраняются отдельно от primary error; `NonZeroExit` хранит stderr только внутри; tracing не логирует stderr/argv/пути.
 - **`CancellationToken`:** `Arc<AtomicBool>`, shared clone, idempotent cancel; предварительная отмена не запускает процесс; гонка cancel/normal exit детерминированно разрешается проверкой токена до классификации успеха.
@@ -672,3 +672,74 @@ Stage 4.7 — Git Changes Frontend Performance Optimization (разрешённ�
 - Performance findings OperationRegistry (snapshot clone под mutex, DTO copies, sync get/cancel handlers, event emit под mutex) не перепроектировались; dev-замеры низколатентные, production-профилирование отсутствует.
 - `<900px` CSS-ветка layout не проверена в реальном окне из-за `minWidth=1080`; jsdom-проверки не заменяют реальную геометрию WebView.
 - Полный Tauri production/release build, запуск release-приложения и E2E Playwright/tauri-driver (с отдельным разрешением) не выполнялись; Git write-операции и Stage 5+ не начаты.
+
+### Stage 4.10 — Production Blockers Remediation (F-01–F-06) — Completed within allowed scope
+
+**Статус:** устранены F-01, F-02, F-03, F-04 и F-06; F-05 выполнен в разрешённом объёме (release profile, документация, реальная release-сборка и runtime smoke). Защищённые инварианты сохранены: S1 (`database::open` до Tauri Builder, exit code `1`), Database Actor admission/shutdown/quarantine protocol, WAL/`synchronous=FULL`/`foreign_keys=ON`/`busy_timeout=5000`/`wal_autocheckpoint=1000`, неизменная SQLite schema, типизированные Git args/flags/env, `GIT_OPTIONAL_LOCKS=0`/`GIT_TERMINAL_PROMPT=0`/`GIT_PAGER=cat`, timeout/cancellation/cleanup, read-only Changes semantics, Single-Instance Guard. Новые зависимости, Windows features, package manager/app identifier/app data path/DB name/license/signing/updater/WebView2 policy не менялись.
+
+#### F-01 — Recovery fail-closed
+
+- `infrastructure/database/startup.rs` проверяет `recovery.json`, `recovery.json.tmp`, `data.failed-*`, `data.restore-*`, `data.corrupt-*` до любого открытия БД; при наличии/ошибке проверки startup блокируется с `DB_RECOVERY_REQUIRED`, БД и артефакты не изменяются.
+- `NotFound` отделён от остальных ошибок metadata/read_dir/access; ошибки доступа fail-closed. Recovery markers проверяются через `symlink_metadata` без следования (broken symlink/reparse detected). Layout paths (`EasyGit` root, `data`, `backups`, `easygit.db`) также проверяются без следования; symlink/reparse/non-regular/non-directory layout отклоняются с `DB_UNSUPPORTED_LAYOUT`.
+- Missing data при наличии recovery/unknown/backup evidence блокируется с `DB_FIRST_RUN_BLOCKED`; recovery UI/процедуры и first-run marker/state machine не реализовывались (Open).
+
+#### F-02 — Zero-byte DB and fresh migration gate
+
+- `Database::open`/`prepare_connection` принимают `StartupMode`; fresh migration разрешена только для `StartupMode::FirstLaunch` (подтверждённого startup inspection). `FirstLaunch` отказывается открывать уже существующий файл БД.
+- Существующий zero-byte `easygit.db` блокируется до `Connection::open` с `DB_UNSUPPORTED_LAYOUT` и сохраняется byte-for-byte вместе с WAL/SHM. Существующая ненулевая неинициализированная/пустая БД (`MigrationStateCorrupt`), повреждённая и too-new БД (`SchemaTooNew`) отклоняются без изменения данных; fresh-миграция не выполняется.
+- Валидная старая Existing-схема проверяется `validate_existing_database` и pre-configuration `integrity_check`, затем проходит backup и миграцию; canonical DB/WAL/SHM/backup не удаляются и не восстанавливаются.
+
+#### F-03 — Early startup diagnostics
+
+- `logging/early.rs` пишет `error_code=... primary=... cleanup[...]` в Windows debugger (`OutputDebugStringW`) и sanitized persistent bootstrap log `%LOCALAPPDATA%\EasyGit\logs\startup-error.log` (fallback `%TEMP%\EasyGit\startup-error.log`, symlink/bootstrap path reject).
+- `app/lifecycle.rs` сообщает ранние ошибки AppPaths, runtime dirs, logging init, DB startup, Tauri build и cleanup; `logging::init` возвращает `LoggingInit { guard, file_sink_error }` (ошибки создания каталога и `try_init` больше не скрываются `.ok()`/eprintln-only).
+- Primary и cleanup ошибки разделены и sanitized; `cleanup.connection_close/worker_join/worker_panic/other` и `DbError::BackupFailed.cleanup_failures` сохраняются раздельно. Native Windows error dialog не добавлен, т.к. `MessageBoxW` потребовал бы нового `windows-sys` feature/разрешения; ограничение документировано в `docs/release.md`.
+
+#### F-04 — Backup temp ownership and cleanup visibility
+
+- `migrations.rs` резервирует temp эксклюзивно через `OpenOptions::create_new(true)` с retry на `AlreadyExists` и уникальными именами `easygit.db.bak-v{from}-{stamp}[-attempt].tmp`; existing final `easygit.db.bak-*` и foreign temp не перезаписываются.
+- Проверяются metadata reserved temp, version и integrity backup; cleanup удаляет только temp текущей попытки; ошибки cleanup возвращаются отдельно в `DbError::BackupFailed { message, cleanup_failures }` (не теряются и не смешиваются с primary). Stale temp и verified backup сохраняются; `let _ = remove_file` отсутствует.
+- Исправлен cleanup helper так, чтобы `NotFound` считалось успехом, а прочие ошибки возвращались как cleanup diagnostics.
+
+#### F-06 — Git executable discovery
+
+- Добавлен `infrastructure/git/git_executable.rs`: детерминированный resolver `well-known Windows Git locations (ProgramFiles, ProgramFiles(x86), LOCALAPPDATA\Programs → Git\cmd, Git\bin) → только абсолютные PATH entries`; пустые/относительные entries, directories, `.cmd`/`.bat` отклоняются; поддерживаются spaces/Unicode/quoted PATH; выбирается первый валидный regular file.
+- `GitCommand::prepare(&GitExecutable)` и `GitRunner::run` передают resolved absolute executable в `Command::new`; flags, controlled env, timeout/cancellation/cleanup сохранены. При отсутствии Git возвращается typed `ExecutableNotFound` → `GIT_EXECUTABLE_NOT_FOUND` без раскрытия путей/PATH; shell/where.exe/PowerShell/cmd/registry/disk scan не используются, new UI/DB setting не добавлялся.
+
+#### F-05 — Production/release process
+
+- В `[profile.release]` явно закреплён `panic = "unwind"` (worker/observer panic containment); `acquire_named` gated `#[cfg(feature = "test-support")]`, чтобы release build не содержал dead-code warning.
+- Создан `docs/release.md`: Open-решения (package manager, identifier/data path/DB name/license/min versions/signing/updater/WebView2/toolchain pinning) явно не выбирались; документированы prerequisites, команды сборки/проверок, артефакты, runtime/startup/backup/Git behavior и ограничения.
+- Выполнена реальная `npm run tauri build`; получены release executable и MSI/NSIS bundles (см. проверки ниже). Clean Windows 10/11 VM/installer/signing/updater/WebView2 offline provisioning не проверялись и остаются `NOT VERIFIED`.
+
+#### Изменённые/созданные файлы Stage 4.10
+
+- Rust: `src-tauri/src/infrastructure/database/{startup.rs,actor.rs,migrations.rs,error.rs,mod.rs}`, `src-tauri/src/errors/app_error.rs`, `src-tauri/src/application/diagnostics.rs`, `src-tauri/src/logging/{mod.rs,early.rs}`, `src-tauri/src/app/lifecycle.rs`, `src-tauri/src/infrastructure/git/{git_executable.rs,git_command.rs,runner.rs,mod.rs}`, `src-tauri/src/single_instance.rs` (только test-support cfg для `acquire_named`), `src-tauri/Cargo.toml` (`panic = "unwind"`).
+- Документация: `docs/release.md`, `docs/security.md`, `docs/error-codes.md`, `ARCHITECTURE.md`, `PROJECT_CONTEXT.md`, `AGENTS.md`, `ROADMAP.md`, `README.md`, `PROGRESS.md`, `CHANGELOG.md`.
+
+#### Проверки Stage 4.10 (фактические результаты)
+
+- `cargo fmt --check` — **passed**.
+- `cargo test --features test-support` — **passed**: **240 unit + 19 integration** (10 `git_changes` + 2 `git_infrastructure` + 2 `git_operations` + 5 `single_instance`) + 0 doc-tests.
+- `cargo clippy --all-targets --all-features -- -D warnings` — **passed**.
+- `cargo clippy --all-targets -- -D warnings` (default features) — **passed**.
+- `npm run typecheck` — **passed**.
+- `npm run lint` — **passed**.
+- `npm run test` — **passed**: 16 files / 119 tests.
+- `npm run build` — **passed** (Vite production frontend bundle `dist/`, также выполняется как `beforeBuildCommand` в `npm run tauri build`).
+- `npm run tauri build` — **passed**; release executable `src-tauri/target/release/easygit.exe`, MSI `src-tauri/target/release/bundle/msi/EasyGit_0.1.0_x64_en-US.msi`, NSIS `src-tauri/target/release/bundle/nsis/EasyGit_0.1.0_x64-setup.exe` (первая сборка dependencies ~13m, затем инкрементальная пересборка после final code edits). Tauri warning о `.app` identifier — известное Open-решение, identifier не менялся.
+- Release runtime smoke (isolated `LOCALAPPDATA`, release `easygit.exe`) — **passed**:
+  - first launch: process remains running, created `EasyGit\data\easygit.db` (4096 bytes) + WAL/SHM, `logs\easygit.log.2026-12-23`, exit code `0` after graceful window close;
+  - `recovery.json` present: exit code `1`, `data` not created, marker preserved byte-for-byte, `logs\startup-error.log` created with `error_code=DB_STARTUP_FAILED` and recovery message, no absolute path/secret leak;
+  - existing zero-byte `easygit.db` with WAL/SHM sentinels: exit code `1`, DB stayed 0 bytes, WAL/SHM preserved, only original entries in `data`, `logs\startup-error.log` created with empty-database message and no absolute path leak.
+  - Temporary isolated runtime directory removed after verification; user `%LOCALAPPDATA%\EasyGit` was not touched.
+- Release artifacts: `src-tauri/target/release/easygit.exe` (13,270,528 bytes), `bundle/msi/EasyGit_0.1.0_x64_en-US.msi` (4,878,336 bytes), `bundle/nsis/EasyGit_0.1.0_x64-setup.exe` (3,399,729 bytes). Tauri emitted only a non-blocking warning about the existing Open `com.easygit.app` identifier; Rust release build produced no warnings after gating test-only `acquire_named`.
+- Не проверялось / `NOT VERIFIED`: установка MSI/NSIS на чистую Windows 10/11 VM, signing/Authenticode, updater, WebView2 offline provisioning, native error dialog, E2E Playwright/tauri-driver, реальное поведение при нехватке прав/повреждённом диске за пределами unit tests.
+
+#### Оставшиеся ограничения / Open
+
+- First-run marker/state machine, recovery UI/процедуры замены каталогов/quarantine, backup retention/fresh-DB policy, DB Actor timeout values (кроме подтверждённых), `TransactionBehavior`, точные поля/индексы схемы и `path_key` остаются Open.
+- Native Windows error dialog не реализован (нужен новый Windows API feature/FFI); диагностика доступна через debugger и bootstrap log.
+- Release decisions (package manager, identifier, data path/DB name, license, min OS/toolchain versions, signing/updater/WebView2 policy) остаются Open.
+- Git executable discovery доверяет родительскому environment/установленному Git (не isolation boundary); custom executable setting отсутствует.
+- Git write-операции и Stage 5+ не реализованы.
