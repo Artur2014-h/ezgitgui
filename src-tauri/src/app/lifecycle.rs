@@ -10,6 +10,7 @@ use crate::application::changes::ChangesService;
 use crate::application::diagnostics::sanitize_message;
 use crate::application::durable_launch::DurableLauncher;
 use crate::application::git_ports::GitChangesPort;
+use crate::application::history::HistoryService;
 use crate::application::local_write::LocalWriteService;
 use crate::application::manual_recovery::ManualRecoveryService;
 use crate::application::operations::{OperationRegistry, OperationShutdownReport};
@@ -23,7 +24,8 @@ use crate::infrastructure::database::{self, Database, ShutdownReport, StartupErr
 use crate::infrastructure::database::{CleanupErrors, DbError};
 use crate::infrastructure::filesystem::paths::AppPaths;
 use crate::infrastructure::git::{
-    new_windows_job_launcher, CliGitChangesAdapter, CliLocalWriteAdapter, WindowsLocalJobInspector,
+    new_windows_job_launcher, CliGitChangesAdapter, CliGitHistoryAdapter, CliLocalWriteAdapter,
+    WindowsLocalJobInspector,
 };
 
 fn report_early_failure(
@@ -87,6 +89,7 @@ pub fn run_inner() -> u8 {
     let settings = SettingsService::new(repository);
     let changes_port: Arc<dyn GitChangesPort> = Arc::new(CliGitChangesAdapter::new());
     let changes = ChangesService::new(changes_port);
+    let history = HistoryService::new(Arc::new(CliGitHistoryAdapter::new()));
     let journal: Arc<dyn RecoveryJournalStore> = Arc::new(database);
     let write_launcher = DurableLauncher::new(Arc::clone(&journal), new_windows_job_launcher());
     let writes = Arc::new(LocalWriteService::new(
@@ -103,6 +106,7 @@ pub fn run_inner() -> u8 {
     let operations = Arc::new(OperationRegistry::new_with_writes(
         changes,
         writes,
+        history,
         operation_events.clone(),
     ));
     let lifecycle_operations = Arc::clone(&operations);
@@ -140,6 +144,7 @@ pub fn run_inner() -> u8 {
             crate::commands::changes::git_start_file_diff,
             crate::commands::changes::git_get_operation,
             crate::commands::changes::git_cancel_operation,
+            crate::commands::history::git_start_history,
             crate::commands::local_write::git_preflight_write,
             crate::commands::local_write::git_get_repository_state,
             crate::commands::local_write::git_resolve_manual_recovery,

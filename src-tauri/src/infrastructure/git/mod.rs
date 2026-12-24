@@ -2,8 +2,9 @@ pub mod adapter;
 pub mod cancellation;
 pub mod diff;
 pub mod error;
-mod git_command;
+pub mod git_command;
 mod git_executable;
+pub mod history;
 #[cfg(windows)]
 mod job_process;
 pub mod limits;
@@ -47,6 +48,10 @@ pub use cancellation::CancellationToken;
 pub use diff::{parse_diff, DiffParseError, DiffParseErrorKind, ParsedDiff};
 pub use error::{CleanupError, GitError, GitErrorKind, OutputStream};
 pub use git_command::GitCommand;
+pub use history::{
+    parse_head_oid_output, parse_head_symbolic_output, parse_history_log_output,
+    parse_local_refs_output, CliGitHistoryAdapter, HistoryParseError,
+};
 pub use local_write::CliLocalWriteAdapter;
 pub use path::RepositoryRoot;
 pub use runner::{GitOutput, GitRunner, RunOptions};

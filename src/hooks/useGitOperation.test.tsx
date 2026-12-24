@@ -63,6 +63,7 @@ function snapshot(
     status: null,
     fileDiff: null,
     writeResult: null,
+    historyResult: null,
     error: null,
     ...overrides,
   };

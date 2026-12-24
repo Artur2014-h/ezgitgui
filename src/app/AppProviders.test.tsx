@@ -25,7 +25,7 @@ const mockedListen = vi.mocked(listen);
 const appInfo: GetAppInfoResponse = {
   name: 'ezgitgui',
   version: '0.1.0',
-  ipcProtocolVersion: 2,
+  ipcProtocolVersion: 3,
   schemaVersion: 1,
 };
 
@@ -65,6 +65,7 @@ function setupBackend(initial: SettingsDto) {
           status: { files: [] },
           fileDiff: null,
           writeResult: null,
+          historyResult: null,
           error: null,
         };
       }
@@ -291,17 +292,17 @@ describe('AppProviders + AppShell', () => {
     expect(useAppStore.getState().activeRepositoryPath).toBe('C:/repo');
   });
 
-  it('renders tabs in Changes → Git Operations → Settings → About order with localized active state', async () => {
+  it('renders tabs in Changes → History → Git Operations → Settings → About order with localized active state', async () => {
     const cases = [
       {
         settings: { locale: 'en', theme: 'system', mode: 'simple' } as SettingsDto,
         navLabel: 'Primary navigation',
-        labels: ['Changes', 'Git Operations', 'Settings', 'About'],
+        labels: ['Changes', 'History', 'Git Operations', 'Settings', 'About'],
       },
       {
         settings: { locale: 'ru', theme: 'system', mode: 'simple' } as SettingsDto,
         navLabel: 'Основная навигация',
-        labels: ['Изменения', 'Git-операции', 'Настройки', 'О приложении'],
+        labels: ['Изменения', 'История', 'Git-операции', 'Настройки', 'О приложении'],
       },
     ];
     for (const item of cases) {
@@ -323,10 +324,10 @@ describe('AppProviders + AppShell', () => {
             button.querySelector('span:last-child')?.textContent?.trim(),
         ),
       ).toEqual(item.labels);
-      expect(buttons[3]).toHaveAttribute('aria-current', 'page');
-      await user.click(buttons[1]!);
-      expect(buttons[1]).toHaveAttribute('aria-current', 'page');
-      expect(buttons[3]).not.toHaveAttribute('aria-current');
+      expect(buttons[4]).toHaveAttribute('aria-current', 'page');
+      await user.click(buttons[2]!);
+      expect(buttons[2]).toHaveAttribute('aria-current', 'page');
+      expect(buttons[4]).not.toHaveAttribute('aria-current');
       expect(useAppStore.getState().activeSection).toBe('operations');
       view.unmount();
     }

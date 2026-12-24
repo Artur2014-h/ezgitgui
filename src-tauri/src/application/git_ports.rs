@@ -7,6 +7,7 @@ use crate::application::cancellation::CancellationToken;
 use crate::application::local_write::LocalWriteError;
 use crate::application::ports::BoxFuture;
 use crate::domain::changes::{ChangedFile, DiffScope, FileDiff, RepoPath};
+use crate::domain::history::{CommitOid, HistoryCommit, LocalRefsSnapshot};
 
 /// Application-level error for Git changes/diff operations. It is independent
 /// of Tauri/IPC and the concrete Git CLI implementation.
@@ -81,6 +82,12 @@ impl ChangesError {
         Self::new(ChangesErrorKind::ResultTooLarge { limit })
     }
 
+    pub fn history_request_invalid(reason: impl Into<String>) -> Self {
+        Self::new(ChangesErrorKind::HistoryRequestInvalid {
+            reason: reason.into(),
+        })
+    }
+
     pub fn estimated_size(&self) -> usize {
         let kind_size = match &self.kind {
             ChangesErrorKind::InvalidRepository { reason }
@@ -89,6 +96,8 @@ impl ChangesError {
             | ChangesErrorKind::GitExecutionFailed { reason }
             | ChangesErrorKind::InvalidStatusData { reason }
             | ChangesErrorKind::InvalidDiffResult { reason }
+            | ChangesErrorKind::HistoryRequestInvalid { reason }
+            | ChangesErrorKind::HistoryParse { reason, .. }
             | ChangesErrorKind::Internal { reason } => reason.len(),
             ChangesErrorKind::GitExecutableNotFound => 0,
             ChangesErrorKind::GitCommandFailed { .. }
@@ -111,6 +120,13 @@ impl ChangesError {
             | ChangesErrorKind::InvalidRepositoryPath
             | ChangesErrorKind::RepositoryNotFound
             | ChangesErrorKind::UnsupportedPathEncoding
+            | ChangesErrorKind::HistoryOutputTooLarge { .. }
+            | ChangesErrorKind::HistorySnapshotNotFound
+            | ChangesErrorKind::HistorySnapshotExpired
+            | ChangesErrorKind::HistoryCursorInvalid
+            | ChangesErrorKind::HistorySnapshotStale
+            | ChangesErrorKind::HistoryRefNotFound
+            | ChangesErrorKind::HistoryTooManyRefs { .. }
             | ChangesErrorKind::FileRead { .. }
             | ChangesErrorKind::Write { .. } => 0,
         };
@@ -279,6 +295,60 @@ impl ChangesError {
                 "The Git operation result is too large.",
                 false,
             ),
+            ChangesErrorKind::HistoryRequestInvalid { .. } => (
+                ErrorCategory::Validation,
+                codes::HISTORY_REQUEST_INVALID,
+                "The history request is invalid.",
+                false,
+            ),
+            ChangesErrorKind::HistoryOutputTooLarge { .. } => (
+                ErrorCategory::Validation,
+                codes::GIT_OUTPUT_TOO_LARGE,
+                "The Git output exceeded the allowed size.",
+                false,
+            ),
+            ChangesErrorKind::HistoryParse { .. } => (
+                ErrorCategory::Internal,
+                codes::GIT_OUTPUT_INVALID,
+                "The Git history output could not be read.",
+                false,
+            ),
+            ChangesErrorKind::HistorySnapshotNotFound => (
+                ErrorCategory::NotFound,
+                codes::HISTORY_SNAPSHOT_NOT_FOUND,
+                "The history snapshot is no longer available.",
+                false,
+            ),
+            ChangesErrorKind::HistorySnapshotExpired => (
+                ErrorCategory::Unavailable,
+                codes::HISTORY_SNAPSHOT_EXPIRED,
+                "The history snapshot expired. Reload history to continue.",
+                true,
+            ),
+            ChangesErrorKind::HistoryCursorInvalid => (
+                ErrorCategory::Validation,
+                codes::HISTORY_CURSOR_INVALID,
+                "The history page cursor is invalid.",
+                false,
+            ),
+            ChangesErrorKind::HistorySnapshotStale => (
+                ErrorCategory::Conflict,
+                codes::HISTORY_SNAPSHOT_STALE,
+                "Repository history changed while it was being loaded. Reload history.",
+                true,
+            ),
+            ChangesErrorKind::HistoryRefNotFound => (
+                ErrorCategory::NotFound,
+                codes::HISTORY_REF_NOT_FOUND,
+                "The selected local branch or tag was not found.",
+                false,
+            ),
+            ChangesErrorKind::HistoryTooManyRefs { .. } => (
+                ErrorCategory::Validation,
+                codes::HISTORY_TOO_MANY_REFS,
+                "The repository has too many local refs to display history.",
+                false,
+            ),
             ChangesErrorKind::Write { error } => {
                 let (category, message) = match error.code() {
                     codes::REPOSITORY_WRITE_IN_PROGRESS
@@ -412,6 +482,24 @@ pub enum ChangesErrorKind {
     ResultTooLarge {
         limit: usize,
     },
+    HistoryRequestInvalid {
+        reason: String,
+    },
+    HistoryOutputTooLarge {
+        limit: usize,
+    },
+    HistoryParse {
+        record_index: usize,
+        reason: String,
+    },
+    HistorySnapshotNotFound,
+    HistorySnapshotExpired,
+    HistoryCursorInvalid,
+    HistorySnapshotStale,
+    HistoryRefNotFound,
+    HistoryTooManyRefs {
+        limit: usize,
+    },
     Internal {
         reason: String,
     },
@@ -500,6 +588,32 @@ impl fmt::Display for ChangesErrorKind {
                     "git operation result exceeds storage limit of {limit} bytes"
                 )
             }
+            Self::HistoryRequestInvalid { reason } => {
+                write!(formatter, "invalid history request: {reason}")
+            }
+            Self::HistoryOutputTooLarge { limit } => {
+                write!(
+                    formatter,
+                    "git history output exceeded limit of {limit} bytes"
+                )
+            }
+            Self::HistoryParse {
+                record_index,
+                reason,
+            } => write!(
+                formatter,
+                "git history parsing failed at record {record_index}: {reason}"
+            ),
+            Self::HistorySnapshotNotFound => formatter.write_str("history snapshot was not found"),
+            Self::HistorySnapshotExpired => formatter.write_str("history snapshot expired"),
+            Self::HistoryCursorInvalid => formatter.write_str("history cursor is invalid"),
+            Self::HistorySnapshotStale => {
+                formatter.write_str("repository refs changed while capturing history")
+            }
+            Self::HistoryRefNotFound => formatter.write_str("selected local ref was not found"),
+            Self::HistoryTooManyRefs { limit } => {
+                write!(formatter, "repository has more than {limit} local refs")
+            }
             Self::Internal { reason } => write!(formatter, "internal changes error: {reason}"),
             Self::Write { error } => write!(formatter, "write operation error: {}", error.code()),
         }
@@ -564,6 +678,25 @@ pub trait GitChangesPort: Send + Sync {
         scope: DiffScope,
         cancellation: CancellationToken,
     ) -> BoxFuture<'a, Result<FileDiff, ChangesError>>;
+}
+
+/// Read-only local history operations. The port accepts only a validated
+/// repository root, typed local refs snapshot reads, and caller-supplied
+/// validated OID tips for `git log` (never ref names or arbitrary revisions).
+pub trait GitHistoryPort: Send + Sync {
+    fn read_refs<'a>(
+        &'a self,
+        repository_path: &'a Path,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<LocalRefsSnapshot, ChangesError>>;
+
+    fn read_commits<'a>(
+        &'a self,
+        repository_path: &'a Path,
+        tips: &'a [CommitOid],
+        max_count: usize,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<HistoryCommit>, ChangesError>>;
 }
 
 #[cfg(test)]

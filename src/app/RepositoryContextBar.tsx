@@ -36,6 +36,7 @@ export function RepositoryContextBar() {
         setDraft(candidate);
         if (candidate !== activeRepositoryPath) {
           queryClient.removeQueries({ queryKey: queryKeys.changes });
+          queryClient.removeQueries({ queryKey: queryKeys.history });
         }
         setActiveRepositoryPath(candidate);
       } catch (caught: unknown) {

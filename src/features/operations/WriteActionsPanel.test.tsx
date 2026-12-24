@@ -73,6 +73,7 @@ describe('WriteActionsPanel', () => {
       status: null,
       fileDiff: null,
       writeResult: null,
+      historyResult: null,
       error: null,
     });
   });

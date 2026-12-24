@@ -7,6 +7,7 @@ export const ru: Record<I18nKey, string> = {
   'nav.label': 'Основная навигация',
   'nav.appInfo': 'О приложении',
   'nav.changes': 'Изменения',
+  'nav.history': 'История',
   'nav.operations': 'Git-операции',
   'nav.settings': 'Настройки',
 
@@ -282,4 +283,90 @@ export const ru: Record<I18nKey, string> = {
   'changes.errors.TOO_MANY_OPERATIONS':
     'Выполняется слишком много операций Git. Повторите попытку.',
   'changes.errors.INTERNAL_ERROR': 'Произошла непредвиденная ошибка.',
+
+  'history.title': 'История',
+  'history.description':
+    'Просмотр локальных коммитов и графа без изменения репозитория.',
+  'history.noRepositoryTitle': 'Репозиторий не выбран',
+  'history.noRepositoryDescription':
+    'Укажите путь к репозиторию в верхней панели и нажмите «Открыть», чтобы просмотреть локальную историю.',
+  'history.filter.label': 'Фильтр истории',
+  'history.filter.head': 'HEAD',
+  'history.filter.allLocalRefs': 'Все локальные ссылки',
+  'history.filter.branches': 'Ветки',
+  'history.filter.tags': 'Теги',
+  'history.filter.branchSelect': 'Локальная ветка',
+  'history.filter.tagSelect': 'Локальный тег',
+  'history.filter.selectPlaceholder': 'Выберите ссылку',
+  'history.refresh': 'Обновить',
+  'history.loadingStatus': 'Загрузка локальной истории…',
+  'history.loadingMore': 'Загрузка следующих коммитов…',
+  'history.cancelling': 'Отмена…',
+  'history.cancel': 'Отмена',
+  'history.cancelLabel': 'Отменить текущую операцию истории',
+  'history.listLabel': 'Локальные коммиты',
+  'history.commitCount': 'Загружено: {count}',
+  'history.loadMore': 'Загрузить ещё',
+  'history.limitReached':
+    'Достигнут предел загруженных коммитов (2000). Уточните фильтр, чтобы продолжить просмотр.',
+  'history.emptyTitle': 'Коммиты не найдены',
+  'history.emptyDescription':
+    'Нет локальных коммитов, соответствующих выбранному фильтру.',
+  'history.errorTitle': 'Не удалось загрузить историю',
+  'history.loadMoreErrorTitle': 'Не удалось загрузить следующие коммиты',
+  'history.retry': 'Повторить',
+  'history.details.title': 'Сведения о коммите',
+  'history.details.emptyTitle': 'Выберите коммит',
+  'history.details.emptyDescription':
+    'Выберите коммит, чтобы просмотреть его метаданные.',
+  'history.details.oid': 'OID коммита',
+  'history.details.parents': 'Родители',
+  'history.details.noParents': 'Нет родителей (корневой коммит)',
+  'history.details.author': 'Автор',
+  'history.details.committer': 'Коммиттер',
+  'history.details.authorDate': 'Дата авторства',
+  'history.details.committerDate': 'Дата коммита',
+  'history.details.subject': 'Тема',
+  'history.details.refs': 'Ссылки',
+  'history.details.noRefs': 'На этом коммите нет локальных ссылок',
+  'history.details.metadataOnly':
+    'Только метаданные коммита в режиме чтения; diff и патчи не загружаются.',
+  'history.refKind.branch': 'Ветка',
+  'history.refKind.tag': 'Тег',
+  'history.headMarker': 'HEAD',
+  'history.errors.default': 'Не удалось выполнить запрос истории.',
+  'history.errors.VALIDATION_ERROR': 'Запрос истории некорректен.',
+  'history.errors.GIT_REPOSITORY_NOT_FOUND': 'Репозиторий не найден.',
+  'history.errors.GIT_REPOSITORY_INVALID':
+    'Указанный путь не является корректным Git-репозиторием.',
+  'history.errors.GIT_EXECUTABLE_NOT_FOUND':
+    'Git не установлен или не найден.',
+  'history.errors.GIT_EXECUTION_FAILED':
+    'Не удалось выполнить операцию Git.',
+  'history.errors.GIT_TIMEOUT':
+    'Операция Git превысила лимит времени.',
+  'history.errors.GIT_CANCELLED': 'Операция истории Git отменена.',
+  'history.errors.GIT_OUTPUT_INVALID':
+    'Не удалось корректно прочитать вывод Git.',
+  'history.errors.GIT_PATH_INVALID': 'Путь к репозиторию некорректен.',
+  'history.errors.GIT_OUTPUT_TOO_LARGE':
+    'Вывод истории Git превышает допустимый размер.',
+  'history.errors.OPERATION_NOT_FOUND': 'Операция больше недоступна.',
+  'history.errors.OPERATION_ALREADY_FINISHED': 'Операция уже завершена.',
+  'history.errors.TOO_MANY_OPERATIONS':
+    'Выполняется слишком много операций Git. Повторите попытку.',
+  'history.errors.INTERNAL_ERROR': 'Произошла непредвиденная ошибка.',
+  'history.errors.HISTORY_REQUEST_INVALID': 'Запрос истории некорректен.',
+  'history.errors.HISTORY_SNAPSHOT_NOT_FOUND':
+    'Снимок истории не найден. Обновите список.',
+  'history.errors.HISTORY_SNAPSHOT_EXPIRED':
+    'Снимок истории устарел. Обновите список, чтобы продолжить.',
+  'history.errors.HISTORY_CURSOR_INVALID':
+    'Недопустимый курсор истории. Обновите список.',
+  'history.errors.HISTORY_SNAPSHOT_STALE':
+    'Ссылки репозитория изменились во время чтения истории. Обновите список.',
+  'history.errors.HISTORY_REF_NOT_FOUND':
+    'Выбранная локальная ссылка не найдена.',
+  'history.errors.HISTORY_TOO_MANY_REFS':
+    'В репозитории слишком много локальных ссылок для просмотра истории.',
 };

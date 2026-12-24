@@ -21,6 +21,12 @@ import type { GetSettingsResponse } from './generated/GetSettingsResponse';
 import type { GitFileDiffDto } from './generated/GitFileDiffDto';
 import type { GitOperationUpdatedEvent } from './generated/GitOperationUpdatedEvent';
 import type { GitStatusDto } from './generated/GitStatusDto';
+import type { HistoryCommitDto } from './generated/HistoryCommitDto';
+import type { HistoryFilterDto } from './generated/HistoryFilterDto';
+import type { HistoryFilterKindDto } from './generated/HistoryFilterKindDto';
+import type { HistoryPageDto } from './generated/HistoryPageDto';
+import type { HistoryRefDto } from './generated/HistoryRefDto';
+import type { HistoryRefKindDto } from './generated/HistoryRefKindDto';
 import type { Locale } from './generated/Locale';
 import type { ManualRecoveryStatusDto } from './generated/ManualRecoveryStatusDto';
 import type { OperationIdDto } from './generated/OperationIdDto';
@@ -38,6 +44,7 @@ import type { ResolveManualRecoveryResponse } from './generated/ResolveManualRec
 import type { SettingsDto } from './generated/SettingsDto';
 import type { SettingsUpdatedEvent } from './generated/SettingsUpdatedEvent';
 import type { StartGitFileDiffRequest } from './generated/StartGitFileDiffRequest';
+import type { StartGitHistoryRequest } from './generated/StartGitHistoryRequest';
 import type { StartGitOperationResponse } from './generated/StartGitOperationResponse';
 import type { StartGitStatusRequest } from './generated/StartGitStatusRequest';
 import type { StartCommitRequest } from './generated/StartCommitRequest';
@@ -74,6 +81,12 @@ export type {
   GitFileDiffDto,
   GitOperationUpdatedEvent,
   GitStatusDto,
+  HistoryCommitDto,
+  HistoryFilterDto,
+  HistoryFilterKindDto,
+  HistoryPageDto,
+  HistoryRefDto,
+  HistoryRefKindDto,
   Locale,
   ManualRecoveryStatusDto,
   OperationIdDto,
@@ -91,6 +104,7 @@ export type {
   SettingsDto,
   SettingsUpdatedEvent,
   StartGitFileDiffRequest,
+  StartGitHistoryRequest,
   StartGitOperationResponse,
   StartGitStatusRequest,
   StartCommitRequest,
@@ -197,6 +211,16 @@ export const RECOVERY_REASON_CODES: readonly RecoveryReasonCodeDto[] = [
   'RECOVERY_LOCK_ARTIFACTS_PRESENT',
   'RECOVERY_INSPECTION_IN_PROGRESS',
   'RECOVERY_RESOLUTION_UNCERTAIN',
+];
+export const HISTORY_FILTER_KINDS: readonly HistoryFilterKindDto[] = [
+  'head',
+  'allLocalRefs',
+  'branch',
+  'tag',
+];
+export const HISTORY_REF_KINDS: readonly HistoryRefKindDto[] = [
+  'branch',
+  'tag',
 ];
 export const MANUAL_RECOVERY_STATUSES: readonly ManualRecoveryStatusDto[] = [
   'resolved',
@@ -390,6 +414,73 @@ export function isStartGitOperationResponse(
   );
 }
 
+export function isHistoryFilterKindDto(
+  value: unknown,
+): value is HistoryFilterKindDto {
+  return isOneOf(value, HISTORY_FILTER_KINDS);
+}
+
+export function isHistoryRefKindDto(
+  value: unknown,
+): value is HistoryRefKindDto {
+  return isOneOf(value, HISTORY_REF_KINDS);
+}
+
+export function isHistoryFilterDto(
+  value: unknown,
+): value is HistoryFilterDto {
+  return (
+    isRecord(value) &&
+    isHistoryFilterKindDto(value.kind) &&
+    (value.name === null || typeof value.name === 'string')
+  );
+}
+
+export function isHistoryRefDto(value: unknown): value is HistoryRefDto {
+  return (
+    isRecord(value) &&
+    typeof value.fullName === 'string' &&
+    typeof value.shortName === 'string' &&
+    isHistoryRefKindDto(value.kind) &&
+    typeof value.targetOid === 'string'
+  );
+}
+
+export function isHistoryCommitDto(
+  value: unknown,
+): value is HistoryCommitDto {
+  return (
+    isRecord(value) &&
+    typeof value.oid === 'string' &&
+    Array.isArray(value.parents) &&
+    value.parents.every((parent) => typeof parent === 'string') &&
+    typeof value.authorName === 'string' &&
+    typeof value.authorEmail === 'string' &&
+    typeof value.authorTimestamp === 'number' &&
+    typeof value.committerName === 'string' &&
+    typeof value.committerEmail === 'string' &&
+    typeof value.committerTimestamp === 'number' &&
+    typeof value.subject === 'string'
+  );
+}
+
+export function isHistoryPageDto(value: unknown): value is HistoryPageDto {
+  return (
+    isRecord(value) &&
+    typeof value.snapshotId === 'string' &&
+    isHistoryFilterDto(value.filter) &&
+    (value.headOid === null || typeof value.headOid === 'string') &&
+    (value.headBranch === null || typeof value.headBranch === 'string') &&
+    Array.isArray(value.refs) &&
+    value.refs.every(isHistoryRefDto) &&
+    Array.isArray(value.commits) &&
+    value.commits.every(isHistoryCommitDto) &&
+    (value.nextCursor === null || typeof value.nextCursor === 'string') &&
+    typeof value.hasMore === 'boolean' &&
+    typeof value.reachedLimit === 'boolean'
+  );
+}
+
 export function isWriteOperationResultDto(
   value: unknown,
 ): value is WriteOperationResultDto {
@@ -420,6 +511,7 @@ export function isGetOperationResponse(
     (value.fileDiff === null || isGitFileDiffDto(value.fileDiff)) &&
     (value.writeResult === null ||
       isWriteOperationResultDto(value.writeResult)) &&
+    (value.historyResult === null || isHistoryPageDto(value.historyResult)) &&
     (value.error === null || isAppError(value.error))
   );
 }

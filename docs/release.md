@@ -30,7 +30,7 @@ Observed workspace tool versions during Stage 4.10 (not an approved minimum-vers
 - Windows 10/11 x64
 - Rust/Cargo `1.100.1`
 - Node.js `26.15.0`, npm `11.21.3`
-- Git `2.56.1.windows.2` (required for Git Changes; not required for app bootstrap/settings)
+- Git `2.56.1.windows.2` (required for Git Changes and read-only History; not required for app bootstrap/settings)
 - Tauri 2 CLI and WebView2 runtime supplied by the platform or installer policy
 
 `Cargo.toml` declares `rust-version = "1.92"` as package metadata; the approved minimum supported versions remain Open.

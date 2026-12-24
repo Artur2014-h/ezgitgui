@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
 use crate::domain::changes::{DiffScope, RepoPath};
+use crate::domain::history::{CommitOid, MAX_LOADED_COMMITS, MAX_LOCAL_REFS};
 
 use super::error::{GitError, GitErrorKind};
 use super::git_executable::GitExecutable;
@@ -196,6 +197,83 @@ impl GitCommand {
             "local.commit-metadata",
             &["show", "-s", "--no-patch", "--format=%H%x00%P%x00%T", oid],
         ))
+    }
+
+    pub(crate) fn local_local_refs(repository_root: &RepositoryRoot) -> Self {
+        Self::local_read(
+            repository_root,
+            "local.refs",
+            &[
+                "for-each-ref",
+                "--sort=refname",
+                "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)",
+                "refs/heads",
+                "refs/tags",
+            ],
+        )
+    }
+
+    pub(crate) fn local_history_log(
+        repository_root: &RepositoryRoot,
+        tips: &[CommitOid],
+        max_count: usize,
+    ) -> Result<Self, GitError> {
+        if tips.is_empty() {
+            return Err(GitError::simple(GitErrorKind::CommandConfiguration(
+                "history log requires at least one validated tip object id".to_owned(),
+            )));
+        }
+        if tips.len() > MAX_LOCAL_REFS + 1 {
+            return Err(GitError::simple(GitErrorKind::CommandConfiguration(
+                "history log tip count exceeds the approved local refs limit".to_owned(),
+            )));
+        }
+        if max_count == 0 || max_count > MAX_LOADED_COMMITS + 1 {
+            return Err(GitError::simple(GitErrorKind::CommandConfiguration(
+                "history log max count is outside the approved bounds".to_owned(),
+            )));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for tip in tips {
+            if !seen.insert(tip.as_str()) {
+                return Err(GitError::simple(GitErrorKind::CommandConfiguration(
+                    "history log tips must be deduplicated".to_owned(),
+                )));
+            }
+            validate_git_oid(tip.as_str())?;
+        }
+
+        // Fixed output format: OID, parents, author name/email/time,
+        // committer name/email/time, subject. `-z` terminates each record
+        // with NUL while internal fields use explicit `%x00` separators.
+        const HISTORY_LOG_FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s";
+        let mut args: Vec<OsString> = [
+            "-c",
+            "core.fsmonitor=false",
+            "log",
+            "--no-color",
+            "--no-show-signature",
+            "--no-decorate",
+            "--encoding=UTF-8",
+            "--topo-order",
+            "-z",
+            &format!("--format={HISTORY_LOG_FORMAT}"),
+            &format!("--max-count={max_count}"),
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        for tip in tips {
+            args.push(OsString::from(tip.as_str()));
+        }
+        // No pathspec is requested; `--` prevents any trailing argument from
+        // being interpreted as a revision or path.
+        args.push(OsString::from("--"));
+        Ok(Self {
+            repository_root: repository_root.clone(),
+            args,
+            operation_name: "local.history-log",
+        })
     }
 
     pub(crate) fn prepare(&self, executable: &GitExecutable) -> Command {

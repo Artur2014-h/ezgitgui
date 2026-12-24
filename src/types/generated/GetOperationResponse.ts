@@ -2,8 +2,9 @@
 import type { AppError } from "./AppError";
 import type { GitFileDiffDto } from "./GitFileDiffDto";
 import type { GitStatusDto } from "./GitStatusDto";
+import type { HistoryPageDto } from "./HistoryPageDto";
 import type { OperationIdDto } from "./OperationIdDto";
 import type { OperationStatusDto } from "./OperationStatusDto";
 import type { WriteOperationResultDto } from "./WriteOperationResultDto";
 
-export type GetOperationResponse = { operationId: OperationIdDto, state: OperationStatusDto, sequence: number, status: GitStatusDto | null, fileDiff: GitFileDiffDto | null, writeResult: WriteOperationResultDto | null, error: AppError | null, };
+export type GetOperationResponse = { operationId: OperationIdDto, state: OperationStatusDto, sequence: number, status: GitStatusDto | null, fileDiff: GitFileDiffDto | null, writeResult: WriteOperationResultDto | null, historyResult: HistoryPageDto | null, error: AppError | null, };

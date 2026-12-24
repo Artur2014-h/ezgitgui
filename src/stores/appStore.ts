@@ -2,7 +2,7 @@ import { create } from 'zustand';
 
 import type { I18nKey } from '../i18n/en';
 
-export type AppSection = 'app-info' | 'changes' | 'operations' | 'settings';
+export type AppSection = 'app-info' | 'changes' | 'history' | 'operations' | 'settings';
 
 export interface AppNotification {
   id: number;

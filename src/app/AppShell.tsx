@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { StatusBar } from '../components/StatusBar';
 import { AppInfoPage } from '../features/app-info/AppInfoPage';
 import { ChangesPage } from '../features/changes/ChangesPage';
+import { HistoryPage } from '../features/history/HistoryPage';
 import { OperationsPage } from '../features/operations/OperationsPage';
 import { SettingsPage } from '../features/settings/SettingsPage';
 import { useI18n } from '../i18n';
@@ -54,9 +55,11 @@ export function AppShell() {
       ? t('nav.settings')
       : activeSection === 'operations'
         ? t('nav.operations')
-        : activeSection === 'changes'
-          ? t('nav.changes')
-          : t('nav.appInfo');
+        : activeSection === 'history'
+          ? t('nav.history')
+          : activeSection === 'changes'
+            ? t('nav.changes')
+            : t('nav.appInfo');
 
   return (
     <div
@@ -89,6 +92,20 @@ export function AppShell() {
               Δ
             </span>
             {!sidebarCollapsed ? <span>{t('nav.changes')}</span> : null}
+          </button>
+          <button
+            type="button"
+            className={`${styles.navItem} ${
+              activeSection === 'history' ? styles.navItemActive : ''
+            }`}
+            onClick={() => navigate('history')}
+            aria-current={activeSection === 'history' ? 'page' : undefined}
+            title={sidebarCollapsed ? t('nav.history') : undefined}
+          >
+            <span className={styles.navIcon} aria-hidden="true">
+              ⎇
+            </span>
+            {!sidebarCollapsed ? <span>{t('nav.history')}</span> : null}
           </button>
           <button
             type="button"
@@ -156,7 +173,9 @@ export function AppShell() {
 
         <main
           className={`${styles.content} ${
-            activeSection === 'changes' || activeSection === 'operations'
+            activeSection === 'changes' ||
+            activeSection === 'history' ||
+            activeSection === 'operations'
               ? styles.contentChanges
               : ''
           }`}
@@ -168,6 +187,8 @@ export function AppShell() {
             <SettingsPage />
           ) : activeSection === 'operations' ? (
             <OperationsPage key={activeRepositoryPath} />
+          ) : activeSection === 'history' ? (
+            <HistoryPage key={activeRepositoryPath} />
           ) : activeSection === 'changes' ? (
             <ChangesPage key={activeRepositoryPath} />
           ) : (

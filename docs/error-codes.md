@@ -152,3 +152,22 @@ Manual recovery reason/error codes are safe localized strings; commands never re
 | `RECOVERY_LOCK_ARTIFACTS_PRESENT` | stillBlocked reason | Git lock artifacts are present; app never removes them |
 | `RECOVERY_INSPECTION_IN_PROGRESS` | Conflict / stillBlocked reason | Another manual or normal repository reservation is active |
 | `RECOVERY_RESOLUTION_UNCERTAIN` | uncertain reason / `Unavailable` | DB timeout/lost ACK or refresh failure; fail-closed, no automatic retry or success claim |
+
+## Stage 5.3 — Read-Only Commit Graph & History Foundation (IPC protocol version 3)
+
+History uses the unified `AppError` envelope; responses contain only safe stable codes/messages, never stderr, argv, absolute paths, raw log output or environment data.
+
+| Code | Category | Meaning |
+|---|---|---|
+| `HISTORY_REQUEST_INVALID` | Validation | Invalid history filter/name combination, page size, or request shape (e.g. snapshotId/cursor not paired) |
+| `HISTORY_CURSOR_INVALID` | Validation | Malformed, already-consumed, mismatched or out-of-bounds page cursor |
+| `HISTORY_SNAPSHOT_NOT_FOUND` | NotFound | Snapshot unknown or evicted by LRU/cleanup; reload history |
+| `HISTORY_SNAPSHOT_EXPIRED` | Unavailable (retryable) | Snapshot idle TTL (5 min) elapsed; reload history |
+| `HISTORY_SNAPSHOT_STALE` | Conflict (retryable) | Local refs changed between before/after capture; no partial snapshot stored, no auto retry |
+| `HISTORY_REF_NOT_FOUND` | NotFound | Selected local branch/tag does not exist in the snapshot |
+| `HISTORY_TOO_MANY_REFS` | Validation | Repository has more than 512 local refs |
+| `GIT_OUTPUT_TOO_LARGE` | Validation | History stdout exceeded 2 MiB read-only runner limit |
+
+- Malformed/oversized history, refs, or `git log` output, duplicate commit OIDs, invalid timestamps/OIDs and empty log output for validated tips map to `GIT_OUTPUT_INVALID` (`Internal`); Git non-zero/spawn/read failures map to `GIT_EXECUTION_FAILED`, timeout/cancellation to `GIT_TIMEOUT`/`GIT_CANCELLED` as for other read-only Git operations.
+- History operations share `OperationRegistry`: `TOO_MANY_OPERATIONS`, `OPERATION_NOT_FOUND`, `OPERATION_ALREADY_FINISHED` retain their existing semantics.
+- No OIDs, revisions, raw ref names, offsets, format strings, argv or environment variables are accepted from the frontend.

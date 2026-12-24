@@ -5,6 +5,7 @@ export const en = {
   'nav.label': 'Primary navigation',
   'nav.appInfo': 'About',
   'nav.changes': 'Changes',
+  'nav.history': 'History',
   'nav.operations': 'Git Operations',
   'nav.settings': 'Settings',
 
@@ -273,6 +274,94 @@ export const en = {
   'changes.errors.TOO_MANY_OPERATIONS':
     'Too many Git operations are running. Try again.',
   'changes.errors.INTERNAL_ERROR': 'An unexpected error occurred.',
+
+  'history.title': 'History',
+  'history.description':
+    'Browse local commits and their graph metadata without changing the repository.',
+  'history.noRepositoryTitle': 'No repository selected',
+  'history.noRepositoryDescription':
+    'Enter a repository path in the top bar and choose Open to browse local history.',
+  'history.filter.label': 'History filter',
+  'history.filter.head': 'HEAD',
+  'history.filter.allLocalRefs': 'All local refs',
+  'history.filter.branches': 'Branches',
+  'history.filter.tags': 'Tags',
+  'history.filter.branchSelect': 'Local branch',
+  'history.filter.tagSelect': 'Local tag',
+  'history.filter.selectPlaceholder': 'Select a ref',
+  'history.refresh': 'Refresh',
+  'history.loadingStatus': 'Loading local history…',
+  'history.loadingMore': 'Loading more commits…',
+  'history.cancelling': 'Cancelling…',
+  'history.cancel': 'Cancel',
+  'history.cancelLabel': 'Cancel running history operation',
+  'history.listLabel': 'Local commits',
+  'history.commitCount': '{count} loaded',
+  'history.loadMore': 'Load more',
+  'history.limitReached':
+    'The loaded commit limit (2000) was reached. Narrow the filter to inspect further history.',
+  'history.emptyTitle': 'No commits found',
+  'history.emptyDescription':
+    'No local commits match the selected history filter.',
+  'history.errorTitle': 'Could not load history',
+  'history.loadMoreErrorTitle': 'Could not load more commits',
+  'history.retry': 'Try again',
+  'history.details.title': 'Commit details',
+  'history.details.emptyTitle': 'Select a commit',
+  'history.details.emptyDescription':
+    'Choose a commit to inspect its metadata.',
+  'history.details.oid': 'Commit OID',
+  'history.details.parents': 'Parents',
+  'history.details.noParents': 'No parents (root commit)',
+  'history.details.author': 'Author',
+  'history.details.committer': 'Committer',
+  'history.details.authorDate': 'Authored',
+  'history.details.committerDate': 'Committed',
+  'history.details.subject': 'Subject',
+  'history.details.refs': 'Refs',
+  'history.details.noRefs': 'No local refs at this commit',
+  'history.details.metadataOnly':
+    'Read-only commit metadata only; diffs and patches are not loaded.',
+  'history.refKind.branch': 'Branch',
+  'history.refKind.tag': 'Tag',
+  'history.headMarker': 'HEAD',
+  'history.errors.default': 'The history request could not be completed.',
+  'history.errors.VALIDATION_ERROR': 'The history request is invalid.',
+  'history.errors.GIT_REPOSITORY_NOT_FOUND':
+    'The repository could not be found.',
+  'history.errors.GIT_REPOSITORY_INVALID':
+    'The repository path is not a valid Git repository.',
+  'history.errors.GIT_EXECUTABLE_NOT_FOUND':
+    'Git is not installed or could not be found.',
+  'history.errors.GIT_EXECUTION_FAILED':
+    'The Git operation could not be completed.',
+  'history.errors.GIT_TIMEOUT': 'The Git operation timed out.',
+  'history.errors.GIT_CANCELLED': 'The Git history operation was cancelled.',
+  'history.errors.GIT_OUTPUT_INVALID':
+    'The Git history output could not be read.',
+  'history.errors.GIT_PATH_INVALID': 'The repository path is invalid.',
+  'history.errors.GIT_OUTPUT_TOO_LARGE':
+    'The Git history output exceeds the allowed size.',
+  'history.errors.OPERATION_NOT_FOUND':
+    'The operation is no longer available.',
+  'history.errors.OPERATION_ALREADY_FINISHED':
+    'The operation has already finished.',
+  'history.errors.TOO_MANY_OPERATIONS':
+    'Too many Git operations are running. Try again.',
+  'history.errors.INTERNAL_ERROR': 'An unexpected error occurred.',
+  'history.errors.HISTORY_REQUEST_INVALID': 'The history request is invalid.',
+  'history.errors.HISTORY_SNAPSHOT_NOT_FOUND':
+    'The history snapshot was not found. Refresh the list.',
+  'history.errors.HISTORY_SNAPSHOT_EXPIRED':
+    'The history snapshot expired. Refresh the list to continue.',
+  'history.errors.HISTORY_CURSOR_INVALID':
+    'The history cursor is invalid. Refresh the list.',
+  'history.errors.HISTORY_SNAPSHOT_STALE':
+    'Repository refs changed while reading history. Refresh the list.',
+  'history.errors.HISTORY_REF_NOT_FOUND':
+    'The selected local ref was not found.',
+  'history.errors.HISTORY_TOO_MANY_REFS':
+    'The repository has too many local refs to browse history.',
 } as const;
 
 export type I18nKey = keyof typeof en;

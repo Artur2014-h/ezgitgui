@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod durable_launch;
 pub mod git_ports;
 pub mod git_process;
+pub mod history;
 pub mod local_write;
 pub mod manual_recovery;
 pub mod operations;

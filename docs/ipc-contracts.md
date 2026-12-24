@@ -164,6 +164,46 @@ Git operations, operation management and IPC use the unified `AppError` envelope
 
 Write requests never accept Git argv, refs, environment variables or pathspec magic. Discard and Stage All have no IPC commands.
 
+## Stage 5.3 — Read-Only Commit Graph & History Foundation (IPC protocol version 3)
+
+`IPC_PROTOCOL_VERSION` is bumped from `2` to `3`. Existing commands keep their contracts; `GetOperationResponse` gains a required nullable `historyResult: HistoryPageDto | null`. History requests never accept OIDs, revisions, raw ref names for Git, offsets, format strings, env vars or argv from the frontend.
+
+### Commands
+
+- `git_start_history`:
+  - Request `StartGitHistoryRequest` (`deny_unknown_fields`, camelCase): `{ repositoryPath: string, filter?: HistoryFilterDto | null, pageSize?: number | null, snapshotId?: string | null, cursor?: string | null }`.
+  - `pageSize` defaults to `100`, allowed range `1..=200`.
+  - `snapshotId` and `cursor` must be provided together (both or neither); each is an opaque backend-issued token: exactly 64 lowercase hexadecimal characters (256-bit CSPRNG). Both present = page request for an existing snapshot; neither present = new initial snapshot. Only two of these combinations are accepted.
+  - `filter` defaults to `{ kind: "head", name: null }` for initial requests; on page requests it is optional but if provided must match the snapshot's filter.
+  - Response `StartGitOperationResponse`: `{ operationId, state: "running" }`; result is retrieved through `git_get_operation`.
+- `HistoryFilterDto = { kind: HistoryFilterKindDto, name: string | null }`; `HistoryFilterKindDto = "head" | "allLocalRefs" | "branch" | "tag"`:
+  - `head` and `allLocalRefs` require `name = null`;
+  - `branch` and `tag` require a canonical local short name (validated Git ref name; no remote refs, `--`, `..`, `@{`, control chars, etc.).
+  - Filters map only to local `refs/heads/*`, `refs/tags/*`, and `HEAD`.
+- `GetOperationResponse.historyResult`:
+  - `HistoryPageDto`: `{ snapshotId, filter, headOid: string | null, headBranch: string | null, refs: HistoryRefDto[], commits: HistoryCommitDto[], nextCursor: string | null, hasMore: boolean, reachedLimit: boolean }`.
+  - `HistoryRefDto`: `{ fullName, shortName, kind: "branch" | "tag", targetOid }`; deterministic order by `fullName`; at most 512 local refs.
+  - `HistoryCommitDto`: `{ oid, parents: string[], authorName, authorEmail, authorTimestamp, committerName, committerEmail, committerTimestamp, subject }`; timestamps are Unix seconds (`number`); no commit body/diff/patch.
+  - Limits: OID 40/64 hex; max 64 parents; identity name/email max 512 bytes each; subject max 1024 bytes; full ref 512 bytes; short ref 256 bytes. Values exceeding limits fail the read (no silent truncation); invalid UTF-8 is replaced with U+FFFD within the byte limit; timestamps require strict decimal format.
+  - `nextCursor` is single-use and bound to the snapshot, repository and filter; consumed/invalid/unrelated cursors are rejected. `hasMore` indicates another page; `reachedLimit = true` when the snapshot stopped at the 2000-commit capture limit.
+  - Snapshots are backend-owned, in-memory only (no persistence): idle TTL 5 minutes, max 8 snapshots with LRU eviction. Page requests never invoke Git; only initial snapshots run read-only Git. Refs are compared before and after the log read; any change returns `HISTORY_SNAPSHOT_STALE` with no auto-retry.
+  - Unborn repositories or filters whose tips resolve to no commits return an empty commit page (`hasMore=false`, `reachedLimit=false`); a missing selected branch/tag returns `HISTORY_REF_NOT_FOUND`.
+
+### History errors / safe boundary
+
+- `HISTORY_REQUEST_INVALID` (`Validation`): invalid filter/name combination, both/only one snapshot token, malformed request; invalid page size or malformed tokens map to `HISTORY_REQUEST_INVALID` / `HISTORY_CURSOR_INVALID` as appropriate.
+- `GIT_OUTPUT_TOO_LARGE` (`Validation`): history stdout exceeds 2 MiB read-only runner limit.
+- `GIT_OUTPUT_INVALID` (`Internal`, `GIT_EXECUTION_FAILED` for non-zero/spawn/read failures as before): malformed history/refs/log output, duplicate commit OIDs, metadata limit violation, unexpected empty log for validated tips.
+- `HISTORY_SNAPSHOT_NOT_FOUND` (`NotFound`): unknown/evicted snapshot; reload history.
+- `HISTORY_SNAPSHOT_EXPIRED` (`Unavailable`, retryable): snapshot idle TTL elapsed; reload history.
+- `HISTORY_CURSOR_INVALID` (`Validation`): malformed/already-used/cursor mismatch/out-of-bounds page cursor.
+- `HISTORY_SNAPSHOT_STALE` (`Conflict`, retryable): local refs changed between before/after captures; no partial snapshot is stored.
+- `HISTORY_REF_NOT_FOUND` (`NotFound`): selected local branch/tag is absent from snapshot.
+- `HISTORY_TOO_MANY_REFS` (`Validation`): more than 512 local refs.
+- stderr, command lines, absolute paths, raw Git output, env vars, secrets and stack traces are never returned; cleanup diagnostics remain Rust-only.
+
+Write requests never accept Git argv, refs, environment variables or pathspec magic. Discard and Stage All have no IPC commands.
+
 ### Operation semantics
 
 - Global `OperationRegistry` limit remains 4 active operations. Repository admission is exclusive per common Git directory, so linked worktrees sharing one common directory conflict while independent repositories may run in parallel.

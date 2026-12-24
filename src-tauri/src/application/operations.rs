@@ -12,10 +12,12 @@ use crate::application::changes::{
 use crate::application::git_ports::{
     ChangesError, ChangesErrorKind, CleanupFailure, CleanupFailureKind,
 };
+use crate::application::history::{HistoryRequest, HistoryService};
 use crate::application::local_write::{
     LocalWriteError, LocalWriteService, PreflightResult, WriteOperationResult,
 };
 use crate::domain::changes::{ChangedFile, DiffScope, FileDiff, RepoPath};
+use crate::domain::history::HistoryPage;
 use crate::errors::AppError;
 
 pub const MAX_PARALLEL_OPERATIONS: usize = 4;
@@ -78,6 +80,7 @@ pub enum OperationResult {
     Status(Vec<ChangedFile>),
     FileDiff(FileDiff),
     Write(WriteOperationResult),
+    History(HistoryPage),
 }
 
 impl OperationResult {
@@ -117,6 +120,9 @@ impl OperationResult {
             }
             Self::Write(result) => {
                 std::mem::size_of::<Self>().saturating_add(result.estimated_size())
+            }
+            Self::History(page) => {
+                std::mem::size_of::<Self>().saturating_add(page.estimated_size())
             }
         }
     }
@@ -349,6 +355,7 @@ enum OperationRequest {
         expected_snapshot_hash: String,
         message: Option<String>,
     },
+    History(HistoryRequest),
 }
 
 /// Application-level single registry for asynchronous Git operations.
@@ -358,6 +365,7 @@ pub struct OperationRegistry {
     config: RegistryConfig,
     changes: ChangesService,
     writes: Option<Arc<LocalWriteService>>,
+    history: Option<HistoryService>,
     events: Arc<dyn OperationEventSink>,
     state: Mutex<RegistryState>,
     next_id: AtomicU64,
@@ -369,6 +377,22 @@ impl OperationRegistry {
         Self::with_config(
             changes,
             None,
+            None,
+            events,
+            RegistryConfig::default(),
+            Arc::new(Instant::now),
+        )
+    }
+
+    pub fn new_with_history(
+        changes: ChangesService,
+        history: HistoryService,
+        events: Arc<dyn OperationEventSink>,
+    ) -> Self {
+        Self::with_config(
+            changes,
+            None,
+            Some(history),
             events,
             RegistryConfig::default(),
             Arc::new(Instant::now),
@@ -378,11 +402,13 @@ impl OperationRegistry {
     pub(crate) fn new_with_writes(
         changes: ChangesService,
         writes: Arc<LocalWriteService>,
+        history: HistoryService,
         events: Arc<dyn OperationEventSink>,
     ) -> Self {
         Self::with_config(
             changes,
             Some(writes),
+            Some(history),
             events,
             RegistryConfig::default(),
             Arc::new(Instant::now),
@@ -392,6 +418,7 @@ impl OperationRegistry {
     fn with_config(
         changes: ChangesService,
         writes: Option<Arc<LocalWriteService>>,
+        history: Option<HistoryService>,
         events: Arc<dyn OperationEventSink>,
         config: RegistryConfig,
         clock: Clock,
@@ -400,6 +427,7 @@ impl OperationRegistry {
             config,
             changes,
             writes,
+            history,
             events,
             state: Mutex::new(RegistryState::new()),
             next_id: AtomicU64::new(1),
@@ -478,6 +506,26 @@ impl OperationRegistry {
             expected_snapshot_hash,
             Some(message),
         )
+    }
+
+    pub fn start_history(
+        self: &Arc<Self>,
+        request: HistoryRequest,
+    ) -> Result<StartedOperation, ChangesError> {
+        if self.history.is_none() {
+            return Err(ChangesError::internal(
+                "history operations are not configured",
+            ));
+        }
+        match &request {
+            HistoryRequest::Initial {
+                repository_path, ..
+            }
+            | HistoryRequest::Page {
+                repository_path, ..
+            } => validate_repository_path(repository_path)?,
+        }
+        self.start_operation(OperationRequest::History(request))
     }
 
     fn start_write(
@@ -584,6 +632,7 @@ impl OperationRegistry {
         let registry = Arc::clone(self);
         let changes = self.changes.clone();
         let writes = self.writes.clone();
+        let history = self.history.clone();
         let supervisor = runtime.spawn(async move {
             let inner_token = token;
             let inner = tokio::spawn(async move {
@@ -630,6 +679,15 @@ impl OperationRegistry {
                             .await
                             .map(OperationResult::Write)
                             .map_err(ChangesError::write)
+                    }
+                    OperationRequest::History(request) => {
+                        let history = history.ok_or_else(|| {
+                            ChangesError::internal("history operations are not configured")
+                        })?;
+                        history
+                            .request_page(request, inner_token)
+                            .await
+                            .map(OperationResult::History)
                     }
                 }
             });
@@ -1269,6 +1327,7 @@ mod tests {
         let registry = Arc::new(OperationRegistry::with_config(
             service,
             None,
+            None,
             sink.clone(),
             registry_config,
             clock,
@@ -1843,6 +1902,7 @@ mod tests {
         let sink = Arc::new(RecordingSink::failing());
         let registry = Arc::new(OperationRegistry::with_config(
             service,
+            None,
             None,
             sink.clone(),
             config(),

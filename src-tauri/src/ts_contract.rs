@@ -16,6 +16,10 @@ mod tests {
         ReportFrontendDiagnosticResponse,
     };
     use crate::commands::events::{GitOperationUpdatedEvent, SettingsUpdatedEvent};
+    use crate::commands::history::{
+        HistoryCommitDto, HistoryFilterDto, HistoryFilterKindDto, HistoryPageDto, HistoryRefDto,
+        HistoryRefKindDto, StartGitHistoryRequest,
+    };
     use crate::commands::local_write::{
         AdmissionStateDto, GetRepositoryStateRequest, PreflightWriteRequest,
         PreflightWriteResponse, RepositoryStateResponse, StartCommitRequest, StartStageRequest,
@@ -110,5 +114,12 @@ mod tests {
         assert_generated!(StartUnstageRequest, "StartUnstageRequest.ts");
         assert_generated!(StartCommitRequest, "StartCommitRequest.ts");
         assert_generated!(WriteOperationResultDto, "WriteOperationResultDto.ts");
+        assert_generated!(HistoryFilterKindDto, "HistoryFilterKindDto.ts");
+        assert_generated!(HistoryFilterDto, "HistoryFilterDto.ts");
+        assert_generated!(HistoryRefKindDto, "HistoryRefKindDto.ts");
+        assert_generated!(HistoryRefDto, "HistoryRefDto.ts");
+        assert_generated!(HistoryCommitDto, "HistoryCommitDto.ts");
+        assert_generated!(HistoryPageDto, "HistoryPageDto.ts");
+        assert_generated!(StartGitHistoryRequest, "StartGitHistoryRequest.ts");
     }
 }

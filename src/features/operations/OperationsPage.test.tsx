@@ -93,6 +93,7 @@ function succeededStatusFor(
     status: { files: statusFiles },
     fileDiff: null,
     writeResult: null,
+    historyResult: null,
     error: null,
   };
 }
@@ -105,6 +106,7 @@ function succeededStatus(operationId: string): GetOperationResponse {
     status: { files },
     fileDiff: null,
     writeResult: null,
+    historyResult: null,
     error: null,
   };
 }

@@ -9,7 +9,7 @@
 | Stage 2 | Git Core | Planned |
 | Stage 3 | Repository Manager | Planned |
 | Stage 4 | Changes and Diff | 4.0 Architecture Freeze, 4.1 Domain, 4.2 Git Infrastructure Foundations, 4.3 Git Status & Diff Parsing, 4.4 Git Changes Integration, 4.5 Operation Management, IPC & Error Mapping, 4.6 React Frontend Changes UI, 4.7 Git Changes Frontend Performance Optimization (authorized frontend-only scope), 4.7.1 Tauri Event Integration Fix, 4.7.2 Independent Scrolling for Changes Panels, 4.8 Integration, Quality & Security Hardening and 4.10 Production Blockers Remediation (F-01–F-06 within allowed scope) completed; Stage 5.1 Write Infrastructure + Hardening H1–H5 completed as infrastructure-only foundation (не Git write/remote feature completion): additive recovery journal migrations v2/v3 via Database Actor, SQL/DB resolution invariants, validated `GitProcessSpec`/controlled env, safeguarded Job Object launcher/private `ProcessConfirmation`, bounded startup local inspection/`RecoveryService` admission states, fail-closed durable completion; Stage 5.2 Local Git Write Operations completed for Stage/Unstage/Commit (IPC v2, recovery integration, frontend controls); Discard deferred (not implemented); remote/UI commands and subsequent stages pending |
-| Stage 5 | Commit Graph | Planned |
+| Stage 5 | Commit Graph | Read-only Commit Graph & History Foundation (5.3.1–5.3.7) completed: local history service/snapshots, strict parser, IPC protocol v3 (`git_start_history`), History tab with custom SVG lanes/virtualization/filters/details; runtime GUI/release smoke remains `UNVERIFIED`; mutating graph operations and subsequent stages not started |
 | Stage 6 | Advanced Git Operations | Planned |
 | Stage 7 | Remote Operations | Planned |
 | Stage 8 | Advanced Tools | Planned |
@@ -48,6 +48,7 @@
 ## Stage 5 — Commit Graph
 
 - [ ] History, interactive graph, branches/tags/HEAD, filters, search, virtualization
+  - **Stage 5.3 Read-Only Commit Graph & History Foundation (5.3.1–5.3.7) completed:** local-only `refs/heads/*`/`refs/tags/*`/HEAD history, strict parser/limits, backend-owned immutable snapshots (page 100 default/max 200, max 2000 commits, max 512 refs, 8 snapshots LRU, TTL 5 min idle, opaque 256-bit single-use cursors, stale-ref fail-closed), IPC protocol v3 (`git_start_history`, `GetOperationResponse.historyResult`), History tab between Changes and Git Operations with custom SVG lane graph, virtualization, HEAD/all-local-refs/branch/tag filters, commit details; no remote-tracking refs, no `--all`, no commit diff/patch, no search. Interactive/mutating graph operations, path/history search and subsequent Stage 5 work not started; real GUI/Tauri runtime remains `UNVERIFIED`.
 
 ## Stage 6 — Advanced Git Operations
 
@@ -98,6 +99,13 @@
 - **Startup inspection:** fixed silent skip of confirmed launch-failure entries; added explicit NotCreated launch-failure assessment, fail-closed insufficient-evidence handling, counted skipped ineligible entries, job_name binding for new launch-failure confirmations. Valid launch-failure entries still remain blocked under H4 `launch_failure_never_resolves`; old entry remains blocked (no auto-resolve, no journal edit). Proposed manual resolution contract documented.
 - **Select All:** moved to `Changed files / Изменённые файлы` header; UI-only checked/indeterminate/unchecked, list-reactive, eligible paths only, responsive wrap; no Git side effects.
 - **Verification:** Rust **337 unit + 19 integration**, frontend **20 files / 137 tests**, all fmt/check/clippy/typecheck/lint/test/build passed; isolated-LocalAppData startup smoke showed `inspected=1`, `launch_failures_blocked=1`. Visual GUI/release smoke remain `UNVERIFIED`.
+
+## Stage 5.3 — Read-Only Commit Graph & History Foundation (completed implementation scope)
+
+- **Backend:** Domain history types/limits/validation; strict `for-each-ref` and fixed-format `git log -z` parsing/Typed GitCommand builders; `HistoryService` with backend-owned immutable snapshots (TTL 5 min idle, 8 snapshots LRU, 256-bit opaque single-use cursors, stale refs before/after log fail-closed, max 2000 commits, max 512 refs); existing `OperationRegistry` remains the sole limiter/admission gate; no Recovery/DurableLauncher/Database Actor/write API usage; SQLite schema/migrations v1–v3 and `single_instance.rs` unchanged.
+- **IPC:** protocol version 3; `git_start_history` with validated request (`repositoryPath`, optional filter/pageSize/snapshotId/cursor, `deny_unknown_fields`), `GetOperationResponse.historyResult`; safe history error codes; ts-rs bindings generated.
+- **Frontend:** typed history service/guards, `useGitHistory` with stale guards/cancellation/pagination, new **History / История** tab in order Changes → History → Git Operations → Settings → About, toolbar filters (HEAD / All Local Refs / local branch / local tag), custom SVG lane graph (no external graph/UI library), virtualized list, commit details (metadata only, no diff), EN/RU i18n.
+- **Checks:** Rust fmt/check/clippy/tests and frontend typecheck/lint/tests/build passed (final counts in `PROGRESS.md`); integration tests cover local refs/filters/pagination/no-mutation and unborn repository. Real Windows GUI/Tauri runtime and existing Stage 5.1/5.2 `UNVERIFIED` runtime checklist remain `UNVERIFIED`; no commit/push.
 
 ## Stage 5.2.7 — Manual Recovery Resolution (completed implementation)
 

@@ -82,6 +82,7 @@ describe('Git changes IPC service', () => {
       },
       fileDiff: null,
       writeResult: null,
+      historyResult: null,
       error: null,
     });
     const response = await getGitOperation('7');
@@ -148,6 +149,7 @@ describe('Git changes IPC service', () => {
       status: { files: [{ path: 'x' }] },
       fileDiff: null,
       writeResult: null,
+      historyResult: null,
       error: null,
     });
     await expect(getGitOperation('7')).rejects.toMatchObject({
