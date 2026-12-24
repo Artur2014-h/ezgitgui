@@ -16,6 +16,11 @@ mod tests {
         ReportFrontendDiagnosticResponse,
     };
     use crate::commands::events::{GitOperationUpdatedEvent, SettingsUpdatedEvent};
+    use crate::commands::local_write::{
+        AdmissionStateDto, GetRepositoryStateRequest, PreflightWriteRequest,
+        PreflightWriteResponse, RepositoryStateResponse, StartCommitRequest, StartStageRequest,
+        StartUnstageRequest, WriteOperationKindDto, WriteOperationResultDto, WriteOutcomeDto,
+    };
     use crate::commands::settings::{
         AppMode, GetSettingsResponse, Locale, SettingsDto, ThemePreference, UpdateSettingsRequest,
         UpdateSettingsResponse,
@@ -94,5 +99,16 @@ mod tests {
         assert_generated!(StartGitOperationResponse, "StartGitOperationResponse.ts");
         assert_generated!(GetOperationResponse, "GetOperationResponse.ts");
         assert_generated!(CancelOperationResponse, "CancelOperationResponse.ts");
+        assert_generated!(WriteOperationKindDto, "WriteOperationKindDto.ts");
+        assert_generated!(WriteOutcomeDto, "WriteOutcomeDto.ts");
+        assert_generated!(AdmissionStateDto, "AdmissionStateDto.ts");
+        assert_generated!(PreflightWriteRequest, "PreflightWriteRequest.ts");
+        assert_generated!(PreflightWriteResponse, "PreflightWriteResponse.ts");
+        assert_generated!(GetRepositoryStateRequest, "GetRepositoryStateRequest.ts");
+        assert_generated!(RepositoryStateResponse, "RepositoryStateResponse.ts");
+        assert_generated!(StartStageRequest, "StartStageRequest.ts");
+        assert_generated!(StartUnstageRequest, "StartUnstageRequest.ts");
+        assert_generated!(StartCommitRequest, "StartCommitRequest.ts");
+        assert_generated!(WriteOperationResultDto, "WriteOperationResultDto.ts");
     }
 }

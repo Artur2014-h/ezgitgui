@@ -20,6 +20,7 @@ export interface ChangesFileListEntry {
   file: ChangedFileDto;
   name: string;
   badges: FileStatusBadge[];
+  checked: boolean;
 }
 
 export interface ChangesFileItemProps {
@@ -30,6 +31,8 @@ export interface ChangesFileItemProps {
   selected: boolean;
   t: Translate;
   onSelect: (file: ChangedFileDto) => void;
+  onToggleCheck?: (path: string) => void;
+  selectionDisabled?: boolean;
   onFocus: (path: string) => void;
   onKeyDown: (event: KeyboardEvent<HTMLButtonElement>, index: number) => void;
   onMeasure: (path: string, height: number) => void;
@@ -44,12 +47,14 @@ export const ChangesFileItem = memo(function ChangesFileItem({
   selected,
   t,
   onSelect,
+  onToggleCheck,
+  selectionDisabled = false,
   onFocus,
   onKeyDown,
   onMeasure,
   onButtonRef,
 }: ChangesFileItemProps) {
-  const { file, name, badges } = entry;
+  const { file, name, badges, checked } = entry;
   const itemRef = useRef<HTMLLIElement | null>(null);
 
   useEffect(() => {
@@ -97,6 +102,14 @@ export const ChangesFileItem = memo(function ChangesFileItem({
       aria-setsize={totalCount}
       aria-posinset={index + 1}
     >
+      <input
+        type="checkbox"
+        className={styles.fileCheckbox}
+        checked={checked}
+        disabled={selectionDisabled}
+        onChange={() => onToggleCheck?.(file.path)}
+        aria-label={t('changes.selectForAction', { path: file.path })}
+      />
       <button
         ref={setButtonNode}
         type="button"

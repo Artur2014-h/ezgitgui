@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::application::cancellation::CancellationToken;
+use crate::application::local_write::LocalWriteError;
 use crate::application::ports::BoxFuture;
 use crate::domain::changes::{ChangedFile, DiffScope, FileDiff, RepoPath};
 
@@ -42,6 +43,10 @@ impl ChangesError {
 
     pub fn cancelled() -> Self {
         Self::new(ChangesErrorKind::Cancelled)
+    }
+
+    pub fn write(error: LocalWriteError) -> Self {
+        Self::new(ChangesErrorKind::Write { error })
     }
 
     pub fn invalid_request(reason: impl Into<String>) -> Self {
@@ -106,7 +111,8 @@ impl ChangesError {
             | ChangesErrorKind::InvalidRepositoryPath
             | ChangesErrorKind::RepositoryNotFound
             | ChangesErrorKind::UnsupportedPathEncoding
-            | ChangesErrorKind::FileRead { .. } => 0,
+            | ChangesErrorKind::FileRead { .. }
+            | ChangesErrorKind::Write { .. } => 0,
         };
         let cleanup_size = self
             .cleanup_failures
@@ -273,6 +279,26 @@ impl ChangesError {
                 "The Git operation result is too large.",
                 false,
             ),
+            ChangesErrorKind::Write { error } => {
+                let (category, message) = match error.code() {
+                    codes::REPOSITORY_WRITE_IN_PROGRESS
+                    | codes::REPOSITORY_RECOVERY_BLOCKED
+                    | codes::REPOSITORY_ADMISSION_UNCERTAIN
+                    | codes::REPOSITORY_LOCKED
+                    | codes::WRITE_SNAPSHOT_STALE
+                    | codes::WRITE_OUTCOME_UNCONFIRMED => {
+                        (ErrorCategory::Conflict, error.message())
+                    }
+                    codes::WRITE_SNAPSHOT_UNAVAILABLE => {
+                        (ErrorCategory::Unavailable, error.message())
+                    }
+                    codes::INTERNAL_ERROR | codes::GIT_EXECUTION_FAILED => {
+                        (ErrorCategory::Internal, error.message())
+                    }
+                    _ => (ErrorCategory::Validation, error.message()),
+                };
+                (category, error.code(), message, error.retryable())
+            }
             ChangesErrorKind::Internal { .. } => (
                 ErrorCategory::Internal,
                 codes::INTERNAL_ERROR,
@@ -389,6 +415,9 @@ pub enum ChangesErrorKind {
     Internal {
         reason: String,
     },
+    Write {
+        error: LocalWriteError,
+    },
 }
 
 impl fmt::Display for ChangesErrorKind {
@@ -472,6 +501,7 @@ impl fmt::Display for ChangesErrorKind {
                 )
             }
             Self::Internal { reason } => write!(formatter, "internal changes error: {reason}"),
+            Self::Write { error } => write!(formatter, "write operation error: {}", error.code()),
         }
     }
 }

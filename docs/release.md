@@ -119,3 +119,27 @@ Stage 4.10 actual verification (2026-12-23):
 - Open release decisions remain Open: package manager, final identifier/data path/DB name, license, minimum versions, signing/updater/WebView2 policy, toolchain pinning.
 
 A successful frontend build or `npm run tauri build` is not equivalent to verified clean-VM installation, signing, updater behavior, or production readiness.
+
+## Stage 5.2 — Local Git write operation notes
+
+- IPC protocol version is `2`; frontend/backend must match the version handshake before using write commands.
+- Implemented local writes: explicit-file Stage (tracked modified/deleted and explicitly selected untracked regular files), existing-HEAD Unstage, and staged-only Commit. Discard and Stage All are not available.
+- Local write timeout is 60 seconds via the existing `LocalWrite` profile; hooks and Git-config signing remain enabled. Commit message input is limited to 64 KiB and passed via stdin.
+- Write admission is exclusive per common Git directory; different repositories can proceed independently up to the existing global limit of 4 active operations. A blocked/uncertain repository must not be retried as if the result were unknown success; restart reads the recovery journal fail-closed.
+- Shutdown does not gracefully close the Database Actor while write operations remain unconfirmed; the app exits 1 and leaves canonical database files untouched.
+- Windows runtime scenarios not exercised by automated unit/integration tests remain `UNVERIFIED`: real crash/power loss/kernel restart Job recovery, `KILL_ON_JOB_CLOSE` abnormal-exit behavior, fallback `AssignProcessToJobObject`, real Tauri startup with unresolved recovery entries, actual signing/GPG/SSH/hook agents and Windows reparse-permission combinations.
+
+## Recovery admission reconciliation and UI follow-up notes
+
+- Local write admission now reconciles stale blocked/uncertain/recovering projections only against the authoritative durable recovery journal before serving/starting writes; an existing genuine unresolved launch-failure entry still keeps the repository blocked (no auto-resolve/replay/retry, no fake confirmation, recovery UI/manual resolution not implemented).
+- The Git Operations UI includes a UI-only Select All next to the `Changed files / Изменённые файлы` header (partial/indeterminate aware, eligible files only, responsive wrap; never triggers Git writes), tabs render Changes → Git Operations → Settings → About, and Recovery messages are localized EN/RU without raw admission enum names. Automated checks are recorded in `PROGRESS.md`; real Windows/Tauri runtime and release smoke remain `UNVERIFIED` until separately run.
+
+## Recovery startup inspection & Select All header follow-up notes
+
+- Startup recovery now assesses confirmed `not_created` launch-failure entries (`launch_failure_verification_required`) instead of silently skipping them, validates trusted confirmation/journal evidence, fails closed when evidence is insufficient, and keeps launch failures blocked (no auto-resolve). Isolated temp-LOCALAPPDATA runtime smoke with a copied unresolved journal logged `unresolved_entries=1 inspected=1 confirmed=0 skipped=0 inspection_errors=0 launch_failures_blocked=1`; the genuine old entry remains blocked pending a future explicit manual-resolution contract. Visual GUI/banner, Select All interaction, hidden console windows and release Tauri smoke remain `UNVERIFIED`.
+- Select All moved from `WriteActionsPanel` to the `Changed files` header via `ChangesFileList` `headerAction`; UI-only behavior and Git Operations/Changes separation are unchanged.
+
+## Stage 5.2.7 — Manual Recovery Resolution release notes
+
+- Manual-only resolution flow supports only failed trusted `not_created`/`no_process_created` Stage/Unstage/Commit entries with complete exact baseline and canonical repository/worktree match; backend performs two bounded read-only snapshots, strict typed evidence validation, atomic Database Actor resolution and repository-scoped manual reservation. Startup remains auto-resolve-free; lock/mismatch/unsupported/legacy cases remain blocked.
+- IPC adds safe recovery issues to repository state, `git_resolve_manual_recovery` command (only path + recoveryId), safe reason codes and localized Git Operations inspect/action/status UI with no automatic invocation/retry. Existing protocol version remains 2; generated TS updated via ts-rs. Old unresolved entry remains blocked until explicit inspection succeeds; residual external TOCTOU and real Windows GUI/runtime/release smoke remain `UNVERIFIED`.

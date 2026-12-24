@@ -105,6 +105,20 @@ impl RecoveryJournalStore for Database {
         })
     }
 
+    fn verify_and_resolve_manual_launch_failure_recovery_entry<'a>(
+        &'a self,
+        operation_id: String,
+        resolution: RecoveryResolution,
+    ) -> BoxFuture<'a, Result<(), RecoveryStoreError>> {
+        let database = self.clone();
+        Box::pin(async move {
+            database
+                .verify_and_resolve_manual_launch_failure_recovery_entry(&operation_id, resolution)
+                .await
+                .map_err(map_store_error)
+        })
+    }
+
     fn acknowledge_entry<'a>(
         &'a self,
         operation_id: String,
@@ -125,6 +139,19 @@ impl RecoveryJournalStore for Database {
         Box::pin(async move {
             database
                 .load_unresolved_recovery_entries()
+                .await
+                .map_err(map_store_error)
+        })
+    }
+
+    fn load_entry<'a>(
+        &'a self,
+        operation_id: String,
+    ) -> BoxFuture<'a, Result<Option<RecoveryJournalEntry>, RecoveryStoreError>> {
+        let database = self.clone();
+        Box::pin(async move {
+            database
+                .load_recovery_entry(&operation_id)
                 .await
                 .map_err(map_store_error)
         })

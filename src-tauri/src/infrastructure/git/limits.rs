@@ -10,6 +10,8 @@ pub const UNTRACKED_FILE_LIMIT: usize = 1024 * 1024;
 pub const MAX_DIFF_LINES: usize = 100_000;
 /// Approved Stage 4.3 status stdout limit.
 pub const STATUS_STDOUT_LIMIT: usize = 8 * 1024 * 1024;
+pub const LOCAL_WRITE_SNAPSHOT_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
+pub const LOCAL_WRITE_WORKTREE_READ_CHUNK: usize = 64 * 1024;
 
 #[cfg(test)]
 mod tests {

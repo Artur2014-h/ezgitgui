@@ -1,4 +1,4 @@
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 pub const APP_NAME: &str = "EasyGit";
 
 /// Backend metadata. Intentionally not serializable: command-specific IPC DTOs

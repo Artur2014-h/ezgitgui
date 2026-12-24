@@ -3,9 +3,73 @@ export const en = {
   'app.tagline': 'Local Git workspace',
 
   'nav.label': 'Primary navigation',
-  'nav.appInfo': 'App Info',
+  'nav.appInfo': 'About',
   'nav.changes': 'Changes',
+  'nav.operations': 'Git Operations',
   'nav.settings': 'Settings',
+
+  'repository.label': 'Repository path',
+  'repository.placeholder': 'C:\\path\\to\\repository',
+  'repository.open': 'Open',
+  'repository.active': 'Active repository: {path}',
+  'repository.none': 'Repository: not selected',
+
+  'operations.title': 'Git Operations',
+  'operations.description':
+    'Stage, unstage and commit selected repository changes through typed backend admission.',
+  'operations.loadingStatus': 'Loading repository changes…',
+  'operations.errorTitle': 'Could not load Git operations',
+  'operations.noRepositoryTitle': 'No repository selected',
+  'operations.noRepositoryDescription':
+    'Enter a repository path in the top bar and choose Open to run Git operations.',
+  'operations.emptyTitle': 'No changes to operate on',
+  'operations.emptyDescription':
+    'This repository has no staged, unstaged or untracked changes.',
+  'operations.selectAll': 'Select all',
+  'operations.admission.open': 'Writes are available for this repository.',
+  'operations.admission.blocked':
+    'Writes to this repository are temporarily blocked. Recovery verification is required.',
+  'operations.admission.uncertain':
+    'The previous write outcome could not be confirmed. Writes remain blocked until recovery verification.',
+  'operations.admission.recovering':
+    'A Git write operation is already running in this repository. Wait for it to finish.',
+  'operations.admission.starting':
+    'A Git write operation is starting in this repository. Wait for it to finish.',
+  'operations.admission.closing':
+    'Writes are unavailable while the application is shutting down.',
+  'operations.recovery.issueKind.stage': 'Stage',
+  'operations.recovery.issueKind.unstage': 'Unstage',
+  'operations.recovery.issueKind.discard': 'Discard',
+  'operations.recovery.issueKind.commit': 'Commit',
+  'operations.recovery.issueKind.fetch': 'Fetch',
+  'operations.recovery.issueKind.push': 'Push',
+  'operations.recovery.issueKind.pull': 'Pull',
+  'operations.recovery.action.resolveFor':
+    'Inspect and resolve recovery: {kind}',
+  'operations.recovery.action.inspecting': 'Inspecting repository…',
+  'operations.recovery.status.resolved': 'Recovery entry resolved.',
+  'operations.recovery.status.stillBlocked':
+    'Recovery verification did not resolve the entry. The repository remains blocked.',
+  'operations.recovery.status.uncertain':
+    'Recovery resolution status could not be confirmed. Refresh the repository state before trying again.',
+  'operations.recovery.reason.RECOVERY_ENTRY_NOT_FOUND':
+    'The recovery entry is no longer pending.',
+  'operations.recovery.reason.RECOVERY_ENTRY_INELIGIBLE':
+    'This recovery entry is not eligible for manual resolution.',
+  'operations.recovery.reason.RECOVERY_IDENTITY_MISMATCH':
+    'The selected repository does not match the recovery entry identity.',
+  'operations.recovery.reason.RECOVERY_WORKTREE_MISMATCH':
+    'The selected worktree does not match the recovery entry identity.',
+  'operations.recovery.reason.RECOVERY_BASELINE_MISMATCH':
+    'The repository state no longer matches the stored recovery baseline.',
+  'operations.recovery.reason.RECOVERY_EVIDENCE_INSUFFICIENT':
+    'Available recovery evidence is insufficient for safe manual resolution.',
+  'operations.recovery.reason.RECOVERY_LOCK_ARTIFACTS_PRESENT':
+    'Repository lock artifacts are present. Remove them outside the application and inspect again.',
+  'operations.recovery.reason.RECOVERY_INSPECTION_IN_PROGRESS':
+    'A recovery inspection is already running for this repository.',
+  'operations.recovery.reason.RECOVERY_RESOLUTION_UNCERTAIN':
+    'The recovery resolution result could not be confirmed. The repository remains blocked until state is reconciled.',
 
   'shell.collapse': 'Collapse sidebar',
   'shell.expand': 'Expand sidebar',
@@ -95,7 +159,7 @@ export const en = {
   'changes.fileStatus': '{scope}: {status}',
   'changes.noRepositoryTitle': 'No repository selected',
   'changes.noRepositoryDescription':
-    'Enter a repository path and choose Load to review changes.',
+    'Enter a repository path in the top bar and choose Open to review changes.',
   'changes.emptyTitle': 'No changes',
   'changes.emptyDescription':
     'This repository has no staged, unstaged or untracked changes.',
@@ -130,6 +194,60 @@ export const en = {
   'changes.diff.hunkLabel': 'Hunk {index}',
   'changes.errorTitle': 'Could not load changes',
   'changes.diffErrorTitle': 'Could not load diff',
+  'changes.selectForAction': 'Select {path} for a Git write operation',
+  'changes.write.title': 'Local Git writes',
+  'changes.write.selectedCount': '{count} selected',
+  'changes.write.stageSelected': 'Stage selected',
+  'changes.write.unstageSelected': 'Unstage selected',
+  'changes.write.commitMessage': 'Commit message',
+  'changes.write.commitPlaceholder': 'Describe the staged changes',
+  'changes.write.messageBytes': '{count} / 65536 bytes',
+  'changes.write.commitConfirm':
+    'I confirm that only already staged changes will be committed.',
+  'changes.write.commitStaged': 'Commit staged ({count})',
+  'changes.write.operationState': 'Operation state: {state}',
+  'changes.write.result':
+    'Outcome: {outcome}. Changed paths: {changed}. Unchanged paths: {unchanged}.',
+  'changes.write.recoveryRequired':
+    'Recovery verification is required. Do not retry automatically.',
+  'changes.write.selectionHint': 'Staged files in this change list: {staged}',
+  'changes.write.noSelection': 'No files selected for write operations.',
+  'changes.write.removeSelection': 'Remove {path} from selection',
+  'changes.writeErrors.default': 'The write operation could not be completed.',
+  'changes.writeErrors.WRITE_REQUEST_INVALID': 'The write request is invalid.',
+  'changes.writeErrors.WRITE_SNAPSHOT_STALE':
+    'The repository changed. Refresh changes and try again.',
+  'changes.writeErrors.WRITE_SNAPSHOT_UNAVAILABLE':
+    'The repository snapshot could not be read safely.',
+  'changes.writeErrors.REPOSITORY_WRITE_IN_PROGRESS':
+    'Another write operation is already active for this repository.',
+  'changes.writeErrors.REPOSITORY_RECOVERY_BLOCKED':
+    'Writes to this repository are temporarily blocked. Recovery verification is required.',
+  'changes.writeErrors.REPOSITORY_ADMISSION_UNCERTAIN':
+    'The previous write outcome could not be confirmed. Writes remain blocked until recovery verification.',
+  'changes.writeErrors.RECOVERY_INSPECTION_IN_PROGRESS':
+    'A manual recovery inspection is already running for this repository.',
+  'changes.writeErrors.REPOSITORY_LOCKED':
+    'Repository lock artifacts are present and are not removed automatically.',
+  'changes.writeErrors.WRITE_OUTCOME_UNCONFIRMED':
+    'The write outcome could not be confirmed; recovery verification is required.',
+  'changes.writeErrors.UNMERGED_PATH_UNSUPPORTED':
+    'Unmerged paths are not supported.',
+  'changes.writeErrors.UNSUPPORTED_PATH_KIND':
+    'The selected path has an unsupported file type.',
+  'changes.writeErrors.UNBORN_HEAD_UNSTAGE_UNSUPPORTED':
+    'Unstaging is not supported before the first commit.',
+  'changes.writeErrors.NOTHING_TO_STAGE': 'No selected file has changes to stage.',
+  'changes.writeErrors.NOTHING_TO_UNSTAGE':
+    'No selected file has staged changes to unstage.',
+  'changes.writeErrors.NOTHING_TO_COMMIT': 'There are no staged changes to commit.',
+  'changes.writeErrors.COMMIT_MESSAGE_INVALID':
+    'Enter a non-empty message under 64 KiB without NUL characters.',
+  'changes.writeErrors.GIT_REPOSITORY_INVALID':
+    'The repository identity could not be validated.',
+  'changes.writeErrors.GIT_EXECUTABLE_NOT_FOUND':
+    'Git is not installed or could not be found.',
+  'changes.writeErrors.GIT_CANCELLED': 'The Git write operation was cancelled.',
   'changes.errors.default': 'The changes request could not be completed.',
   'changes.errors.VALIDATION_ERROR': 'The changes request is invalid.',
   'changes.errors.GIT_REPOSITORY_NOT_FOUND':

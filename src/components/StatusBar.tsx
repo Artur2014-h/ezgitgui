@@ -8,9 +8,11 @@ export function StatusBar({ section }: { section: AppSection }) {
   const sectionLabel =
     section === 'settings'
       ? t('nav.settings')
-      : section === 'changes'
-        ? t('nav.changes')
-        : t('nav.appInfo');
+      : section === 'operations'
+        ? t('nav.operations')
+        : section === 'changes'
+          ? t('nav.changes')
+          : t('nav.appInfo');
 
   return (
     <footer className="status-bar">

@@ -2,6 +2,7 @@ pub mod app_info;
 pub mod changes;
 pub mod diagnostics;
 pub mod events;
+pub mod local_write;
 pub mod settings;
 
 use std::time::Instant;

@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::application::cancellation::CancellationToken;
 use crate::application::durable_launch::{
     JobProcessLauncher, ProcessCleanupReport, ProcessControlError, ProcessLaunchFailure,
-    SuspendedProcessControl,
+    ProcessWaitError, ProcessWaitOutcome, SuspendedProcessControl,
 };
 use crate::application::git_process::GitProcessSpec;
 use crate::domain::recovery::{
@@ -46,6 +46,8 @@ use crate::domain::recovery::{
 
 const JOB_OBJECT_QUERY: u32 = 0x0004;
 const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+const JOB_CREATE_FLAGS: u32 =
+    CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const JOB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 const STILL_ACTIVE_EXIT_CODE: u32 = 259;
@@ -123,16 +125,16 @@ impl JobProcessError {
         }
     }
 
-    fn launch_failure(&self) -> ProcessLaunchFailure {
+    fn launch_failure(&self, job_name: &str) -> ProcessLaunchFailure {
         ProcessLaunchFailure {
             message: self.kind.to_string(),
             process_state: self.cleanup.process_state,
             cleanup_errors: self.cleanup.cleanup_errors.clone(),
-            confirmation: self.launch_failure_confirmation().map(Box::new),
+            confirmation: self.launch_failure_confirmation(job_name).map(Box::new),
         }
     }
 
-    fn launch_failure_confirmation(&self) -> Option<ProcessConfirmation> {
+    fn launch_failure_confirmation(&self, job_name: &str) -> Option<ProcessConfirmation> {
         if self.cleanup.process_state != ProcessState::NotCreated
             || self.cleanup.cleanup_errors.iter().any(|item| item.blocking)
         {
@@ -140,7 +142,7 @@ impl JobProcessError {
         }
         ProcessConfirmation::from_trusted_observation(
             ConfirmedProcessState::NotCreated,
-            None,
+            (!job_name.is_empty()).then(|| job_name.to_owned()),
             None,
             None,
             None,
@@ -618,7 +620,7 @@ impl JobProcess {
     }
 
     fn wait_for_completion(
-        mut self,
+        &mut self,
         timeout: Duration,
         cancellation: Option<&CancellationToken>,
         stdout_limit: usize,
@@ -793,7 +795,7 @@ impl JobProcess {
     }
 
     fn fail_with_primary(
-        mut self,
+        &mut self,
         kind: JobProcessErrorKind,
         stdout_reader: Option<ReaderHandle>,
         stderr_reader: Option<ReaderHandle>,
@@ -863,6 +865,35 @@ impl SuspendedProcessControl for JobProcess {
     ) -> Result<ProcessConfirmation, ProcessControlError> {
         self.confirm_and_terminate_internal(timeout)
     }
+
+    fn wait_for_completion(
+        &mut self,
+        timeout: Duration,
+        cancellation: Option<&crate::application::cancellation::CancellationToken>,
+    ) -> Result<ProcessWaitOutcome, ProcessWaitError> {
+        let stdout_limit =
+            crate::application::git_process::GitExecutionProfile::LocalWrite.stdout_limit();
+        let stderr_limit =
+            crate::application::git_process::GitExecutionProfile::LocalWrite.stderr_limit();
+        match JobProcess::wait_for_completion(
+            self,
+            timeout,
+            cancellation,
+            stdout_limit,
+            stderr_limit,
+        ) {
+            Ok(completed) => Ok(ProcessWaitOutcome {
+                exit_code: completed.exit_code,
+                cleanup: completed.cleanup,
+            }),
+            Err(error) => Err(ProcessWaitError {
+                cancelled: matches!(error.kind, JobProcessErrorKind::Cancelled),
+                timed_out: matches!(error.kind, JobProcessErrorKind::Timeout(_)),
+                message: error.kind.to_string(),
+                cleanup: error.cleanup,
+            }),
+        }
+    }
 }
 
 impl Drop for JobProcess {
@@ -918,9 +949,10 @@ impl JobProcessLauncher for WindowsJobProcessLauncher {
         job_name: String,
         spec: GitProcessSpec,
     ) -> Result<Box<dyn SuspendedProcessControl>, ProcessLaunchFailure> {
+        let failure_job_name = job_name.clone();
         JobProcess::spawn_suspended(job_name, spec)
             .map(|process| Box::new(process) as Box<dyn SuspendedProcessControl>)
-            .map_err(|error| error.launch_failure())
+            .map_err(|error| error.launch_failure(&failure_job_name))
     }
 }
 
@@ -1548,10 +1580,7 @@ fn create_process_once(
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT
-                | EXTENDED_STARTUPINFO_PRESENT,
+            JOB_CREATE_FLAGS,
             environment.as_ptr() as *const c_void,
             current_dir.as_ptr(),
             &startup.StartupInfo as *const STARTUPINFOW,
@@ -2086,6 +2115,7 @@ mod tests {
         let invalid_executable = temp.path().join("ezgitgui-no-such-valid-pe.exe");
         std::fs::write(&invalid_executable, b"not a pe image").expect("fake exe");
         let missing_name = generate_job_name().expect("job name");
+        let failed_launch_name = missing_name.clone();
         let missing = JobProcess::spawn_suspended(
             missing_name,
             GitProcessSpec::new(
@@ -2104,6 +2134,12 @@ mod tests {
             JobProcessErrorKind::ProcessCreationFailed(_)
         ));
         assert_eq!(missing.cleanup.process_state, ProcessState::NotCreated);
+        let launch_failure = missing.launch_failure(&failed_launch_name);
+        let confirmation = launch_failure
+            .confirmation
+            .expect("trusted not-created confirmation");
+        assert_eq!(confirmation.job_name(), Some(failed_launch_name.as_str()));
+        assert!(confirmation.is_confirmed_terminal_or_not_created());
 
         let job_name = generate_job_name().expect("job name");
         let _first = JobProcess::spawn_suspended(job_name.clone(), helper_config(&["noop"], None))
@@ -2231,6 +2267,16 @@ mod tests {
         let cleanup = process.terminate_and_confirm(Duration::from_secs(1));
         assert_eq!(cleanup.process_state, ProcessState::TerminatedConfirmed);
         assert!(!std::path::Path::new(&completed).exists());
+    }
+
+    #[test]
+    fn job_launch_flags_keep_suspended_job_and_hidden_console() {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW};
+        assert_ne!(JOB_CREATE_FLAGS & CREATE_SUSPENDED, 0);
+        assert_ne!(JOB_CREATE_FLAGS & CREATE_NO_WINDOW, 0);
+        assert_eq!(JOB_CREATE_FLAGS & CREATE_NEW_CONSOLE, 0);
+        assert_ne!(JOB_CREATE_FLAGS & EXTENDED_STARTUPINFO_PRESENT, 0);
+        assert_ne!(JOB_CREATE_FLAGS & CREATE_UNICODE_ENVIRONMENT, 0);
     }
 
     #[test]

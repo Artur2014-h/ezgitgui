@@ -14,11 +14,12 @@ use super::error::DbError;
 use super::migrations::{self, Migration};
 use super::startup::StartupMode;
 use super::verify::{foreign_key_check, integrity_check, map_sqlite, quick_check};
+use crate::domain::manual_recovery::validate_manual_launch_failure_resolution_for_entry;
 use crate::domain::recovery::{
     ConfirmationMethod, ConfirmedProcessState, LocalRecoveryVerification, NewRecoveryEntry,
     OperationOutcome, OperationRecoveryKind, ProcessConfirmation, ProcessState, RecoveryBaseline,
     RecoveryClassification, RecoveryJournalEntry, RecoveryPayload, RecoveryPhase,
-    RecoveryRequirement, RecoveryResolution, RecoveryState,
+    RecoveryRequirement, RecoveryResolution, RecoveryState, LAUNCH_FAILURE_VERIFICATION_REQUIRED,
 };
 use crate::errors::codes;
 
@@ -240,6 +241,10 @@ enum DbCommand {
     LoadUnresolvedRecoveryEntries {
         reply: oneshot::Sender<Result<Vec<RecoveryJournalEntry>, DbError>>,
     },
+    LoadRecoveryEntry {
+        operation_id: String,
+        reply: oneshot::Sender<Result<Option<RecoveryJournalEntry>, DbError>>,
+    },
     PrepareRecoveryEntry {
         entry: Box<NewRecoveryEntry>,
         reply: oneshot::Sender<Result<(), DbError>>,
@@ -271,6 +276,11 @@ enum DbCommand {
         reply: oneshot::Sender<Result<(), DbError>>,
     },
     VerifyAndResolveRecoveryEntry {
+        operation_id: String,
+        resolution: Box<RecoveryResolution>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    VerifyAndResolveManualLaunchFailureRecoveryEntry {
         operation_id: String,
         resolution: Box<RecoveryResolution>,
         reply: oneshot::Sender<Result<(), DbError>>,
@@ -502,6 +512,17 @@ impl Database {
             .await
     }
 
+    pub async fn load_recovery_entry(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<RecoveryJournalEntry>, DbError> {
+        self.request(|reply| DbCommand::LoadRecoveryEntry {
+            operation_id: operation_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
     pub async fn prepare_recovery_entry(&self, entry: NewRecoveryEntry) -> Result<(), DbError> {
         self.request(|reply| DbCommand::PrepareRecoveryEntry {
             entry: Box::new(entry),
@@ -584,6 +605,21 @@ impl Database {
             resolution: Box::new(resolution),
             reply,
         })
+        .await
+    }
+
+    pub async fn verify_and_resolve_manual_launch_failure_recovery_entry(
+        &self,
+        operation_id: &str,
+        resolution: RecoveryResolution,
+    ) -> Result<(), DbError> {
+        self.request(
+            |reply| DbCommand::VerifyAndResolveManualLaunchFailureRecoveryEntry {
+                operation_id: operation_id.to_owned(),
+                resolution: Box::new(resolution),
+                reply,
+            },
+        )
         .await
     }
 
@@ -993,6 +1029,14 @@ fn actor_main(
                 let result = load_unresolved_recovery_entries(&conn);
                 let _ = reply.send(result);
             }
+            Some(DbCommand::LoadRecoveryEntry {
+                operation_id,
+                reply,
+            }) => {
+                release_ordinary(&shared);
+                let result = load_recovery_entry_by_id(&conn, &operation_id);
+                let _ = reply.send(result);
+            }
             Some(DbCommand::PrepareRecoveryEntry { entry, reply }) => {
                 release_ordinary(&shared);
                 let result = prepare_recovery_entry(&mut conn, &entry);
@@ -1058,6 +1102,19 @@ fn actor_main(
                 release_ordinary(&shared);
                 let result =
                     verify_and_resolve_recovery_entry(&mut conn, &operation_id, &resolution);
+                let _ = reply.send(result);
+            }
+            Some(DbCommand::VerifyAndResolveManualLaunchFailureRecoveryEntry {
+                operation_id,
+                resolution,
+                reply,
+            }) => {
+                release_ordinary(&shared);
+                let result = verify_and_resolve_manual_launch_failure_recovery_entry(
+                    &mut conn,
+                    &operation_id,
+                    &resolution,
+                );
                 let _ = reply.send(result);
             }
             Some(DbCommand::AcknowledgeRecoveryEntry {
@@ -1946,6 +2003,15 @@ fn validate_resolution_for_entry(
     entry: &RecoveryJournalEntry,
     resolution: &RecoveryResolution,
 ) -> Result<(), DbError> {
+    if entry
+        .recovery_requirements
+        .iter()
+        .any(|requirement| requirement.code == LAUNCH_FAILURE_VERIFICATION_REQUIRED)
+    {
+        return Err(DbError::DatabaseOperationFailed(
+            "launch-failure recovery entry requires dedicated manual resolution".to_owned(),
+        ));
+    }
     if entry.phase != RecoveryPhase::OutcomeRecorded {
         return Err(DbError::DatabaseOperationFailed(
             "recovery entry is not in outcome_recorded phase".to_owned(),
@@ -2077,6 +2143,15 @@ fn validate_resolution_for_entry(
         | OperationRecoveryKind::Discard
         | OperationRecoveryKind::Commit => {
             validate_local("local operation")?;
+            if matches!(
+                entry.kind,
+                OperationRecoveryKind::Stage
+                    | OperationRecoveryKind::Unstage
+                    | OperationRecoveryKind::Commit
+            ) {
+                crate::domain::local_write::validate_local_write_resolution(entry, resolution)
+                    .map_err(DbError::DatabaseOperationFailed)?;
+            }
         }
         OperationRecoveryKind::Fetch => {
             validate_local("fetch")?;
@@ -2219,6 +2294,57 @@ fn verify_and_resolve_recovery_entry(
     Ok(())
 }
 
+fn verify_and_resolve_manual_launch_failure_recovery_entry(
+    conn: &mut Connection,
+    operation_id: &str,
+    resolution: &RecoveryResolution,
+) -> Result<(), DbError> {
+    let now = crate::util::now_unix_ms();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sqlite)?;
+    let entry = load_recovery_entry_by_id(&transaction, operation_id)?.ok_or_else(|| {
+        DbError::DatabaseOperationFailed("recovery entry was not found".to_owned())
+    })?;
+    validate_manual_launch_failure_resolution_for_entry(&entry, resolution)
+        .map_err(DbError::DatabaseOperationFailed)?;
+    let verification_json = serde_json::to_string(resolution).map_err(|error| {
+        DbError::DatabaseOperationFailed(format!(
+            "cannot serialize manual recovery verification: {error}"
+        ))
+    })?;
+    let updated = transaction
+        .execute(
+            "UPDATE operation_recovery_journal
+             SET phase = 'resolved', recovery_state = 'verified',
+                 recovery_verified_at = ?2, recovery_classification = ?3,
+                 recovery_verification_json = ?4,
+                 recovery_requirements_json = NULL,
+                 resolved_at = ?5, updated_at = ?5
+             WHERE operation_id = ?1
+               AND phase = 'outcome_recorded'
+               AND recovery_state = 'blocked'
+               AND outcome = 'failed'
+               AND resolved_at IS NULL
+               AND recovery_verification_json IS NULL",
+            rusqlite::params![
+                operation_id,
+                now,
+                resolution.classification.as_str(),
+                verification_json,
+                now
+            ],
+        )
+        .map_err(map_sqlite)?;
+    if updated != 1 {
+        return Err(DbError::DatabaseOperationFailed(
+            "manual recovery entry could not be resolved".to_owned(),
+        ));
+    }
+    transaction.commit().map_err(map_sqlite)?;
+    Ok(())
+}
+
 fn acknowledge_recovery_entry(conn: &mut Connection, operation_id: &str) -> Result<(), DbError> {
     let now = crate::util::now_unix_ms();
     let transaction = conn
@@ -2253,6 +2379,9 @@ fn drain_queue(rx: &mut mpsc::Receiver<DbCommand>) {
             DbCommand::LoadUnresolvedRecoveryEntries { reply } => {
                 let _ = reply.send(Err(DbError::Closed));
             }
+            DbCommand::LoadRecoveryEntry { reply, .. } => {
+                let _ = reply.send(Err(DbError::Closed));
+            }
             DbCommand::PrepareRecoveryEntry { reply, .. }
             | DbCommand::MarkProcessAssigned { reply, .. }
             | DbCommand::MarkResumeAuthorized { reply, .. }
@@ -2260,6 +2389,7 @@ fn drain_queue(rx: &mut mpsc::Receiver<DbCommand>) {
             | DbCommand::ConfirmProcessState { reply, .. }
             | DbCommand::BlockRecoveryEntry { reply, .. }
             | DbCommand::VerifyAndResolveRecoveryEntry { reply, .. }
+            | DbCommand::VerifyAndResolveManualLaunchFailureRecoveryEntry { reply, .. }
             | DbCommand::AcknowledgeRecoveryEntry { reply, .. } => {
                 let _ = reply.send(Err(DbError::Closed));
             }
@@ -2897,12 +3027,18 @@ mod tests {
 #[cfg(test)]
 mod recovery_journal_tests {
     use super::*;
+    use crate::domain::manual_recovery::{
+        ManualLaunchFailureEvidence, ManualPathIndexEntry, ManualPathObservation,
+        ManualProcessConfirmationRef, ManualRecoveryAction, ManualRecoveryBaselineEvidence,
+        ManualRecoveryObservedEvidence, ManualResolutionConfirmation,
+        MANUAL_LAUNCH_FAILURE_EVIDENCE_SCHEMA_VERSION,
+    };
     use crate::domain::recovery::{
         CleanupDiagnostic, CleanupDiagnosticKind, ConfirmationMethod, ConfirmedProcessState,
         LocalRecoveryVerification, NewRecoveryEntry, OperationOutcome, OperationRecoveryKind,
         ProcessConfirmation, RecoveryBaseline, RecoveryClassification, RecoveryJournalEntry,
-        RecoveryPayload, RecoveryPhase, RecoveryResolution, RemoteRecoveryVerification,
-        RemoteVerificationResult,
+        RecoveryPayload, RecoveryPhase, RecoveryRequirement, RecoveryResolution,
+        RemoteRecoveryVerification, RemoteVerificationResult, LAUNCH_FAILURE_VERIFICATION_REQUIRED,
     };
     use crate::infrastructure::database::MIGRATIONS;
     use tempfile::tempdir;
@@ -2922,6 +3058,7 @@ mod recovery_journal_tests {
                 worktree_fingerprint: Some("wt".to_owned()),
             },
             payload: RecoveryPayload {
+                worktree_key: Some("worktree-1".to_owned()),
                 paths: vec!["src/lib.rs".to_owned()],
                 expected_before_oid: Some("before".to_owned()),
                 expected_after_oid: Some("after".to_owned()),
@@ -3422,6 +3559,276 @@ mod recovery_journal_tests {
             remote: None,
             verified_at: 100,
         }
+    }
+
+    fn manual_entry(operation_id: &str, job_name: &str) -> NewRecoveryEntry {
+        let hash = "a".repeat(64);
+        NewRecoveryEntry {
+            operation_id: operation_id.to_owned(),
+            repository_key: "repo-key".to_owned(),
+            kind: OperationRecoveryKind::Stage,
+            job_name: job_name.to_owned(),
+            baseline: RecoveryBaseline {
+                snapshot_hash: hash.clone(),
+                generation: 1,
+                head_oid: Some("1".repeat(40)),
+                head_ref: Some("refs/heads/main".to_owned()),
+                index_fingerprint: Some(hash.clone()),
+                worktree_fingerprint: Some(hash),
+            },
+            payload: RecoveryPayload {
+                worktree_key: Some("worktree-1".to_owned()),
+                paths: vec!["src/lib.rs".to_owned()],
+                ..RecoveryPayload::default()
+            },
+        }
+    }
+
+    async fn seed_manual_launch_failure(
+        db: &Database,
+        operation_id: &str,
+        job_name: &str,
+    ) -> RecoveryJournalEntry {
+        db.prepare_recovery_entry(manual_entry(operation_id, job_name))
+            .await
+            .expect("prepare");
+        let confirmation = ProcessConfirmation::confirmed_for_tests(
+            ConfirmedProcessState::NotCreated,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ConfirmationMethod::NoProcessCreated,
+            Vec::new(),
+            1_000,
+        )
+        .expect("confirmation");
+        db.confirm_process_state(operation_id, confirmation)
+            .await
+            .expect("confirm");
+        db.record_terminal_outcome(operation_id, OperationOutcome::Failed)
+            .await
+            .expect("failed");
+        db.block_recovery_entry(
+            operation_id,
+            vec![RecoveryRequirement::new(
+                LAUNCH_FAILURE_VERIFICATION_REQUIRED,
+                "Launch failed; recovery verification is required before resolution",
+            )],
+        )
+        .await
+        .expect("block");
+        db.load_recovery_entry(operation_id)
+            .await
+            .expect("load")
+            .expect("entry")
+    }
+
+    fn manual_resolution_for(entry: &RecoveryJournalEntry) -> RecoveryResolution {
+        let hash = entry.baseline.snapshot_hash.clone();
+        let confirmation = entry.process_confirmation.as_ref().expect("confirmation");
+        let verified_at = 1_000_002;
+        let evidence = ManualLaunchFailureEvidence {
+            schema_version: MANUAL_LAUNCH_FAILURE_EVIDENCE_SCHEMA_VERSION,
+            recovery_operation_id: entry.operation_id.clone(),
+            manual_request_id: "manual-request-1".to_owned(),
+            repository_key: entry.repository_key.clone(),
+            worktree_key: entry.payload.worktree_key.clone().expect("worktree key"),
+            kind: entry.kind,
+            process_confirmation_ref: ManualProcessConfirmationRef::from_confirmation(confirmation),
+            baseline: ManualRecoveryBaselineEvidence {
+                snapshot_hash: hash.clone(),
+                generation: 1,
+                head_oid: entry.baseline.head_oid.clone(),
+                head_ref: entry.baseline.head_ref.clone(),
+                index_fingerprint: entry.baseline.index_fingerprint.clone().expect("index"),
+                worktree_fingerprint: entry
+                    .baseline
+                    .worktree_fingerprint
+                    .clone()
+                    .expect("worktree"),
+            },
+            observed: ManualRecoveryObservedEvidence {
+                snapshot_hash: hash.clone(),
+                head_oid: entry.baseline.head_oid.clone(),
+                head_ref: entry.baseline.head_ref.clone(),
+                index_fingerprint: entry.baseline.index_fingerprint.clone().expect("index"),
+                worktree_fingerprint: entry
+                    .baseline
+                    .worktree_fingerprint
+                    .clone()
+                    .expect("worktree"),
+                lock_artifacts_present: false,
+                unexpected_mutation_detected: false,
+                selected_paths: entry.payload.paths.clone(),
+                path_observations: vec![ManualPathObservation {
+                    path: "src/lib.rs".to_owned(),
+                    index_status: "modified".to_owned(),
+                    worktree_status: "modified".to_owned(),
+                    index_entries: vec![ManualPathIndexEntry {
+                        mode: "100644".to_owned(),
+                        oid: "2".repeat(40),
+                        stage: 0,
+                    }],
+                    worktree_digest: Some(hash.clone()),
+                }],
+            },
+            stable_snapshot_hashes: [hash.clone(), hash.clone()],
+            manual_confirmation: ManualResolutionConfirmation {
+                explicit_user_action: true,
+                action: ManualRecoveryAction::ResolveLaunchFailure,
+                request_id: "manual-request-1".to_owned(),
+                initiated_at: 1_000_000,
+            },
+            observed_at: 1_000_001,
+            verified_at,
+        }
+        .to_json()
+        .expect("evidence json");
+        RecoveryResolution {
+            classification: RecoveryClassification::Failed,
+            process_confirmation: confirmation.clone(),
+            local: Some(LocalRecoveryVerification {
+                operation_id: entry.operation_id.clone(),
+                repository_key: entry.repository_key.clone(),
+                kind: entry.kind,
+                baseline_snapshot_hash: hash.clone(),
+                observed_snapshot_hash: hash,
+                head_before: entry.baseline.head_oid.clone(),
+                head_after: entry.baseline.head_oid.clone(),
+                index_before: entry.baseline.index_fingerprint.clone().expect("index"),
+                index_after: entry.baseline.index_fingerprint.clone().expect("index"),
+                worktree_before: entry
+                    .baseline
+                    .worktree_fingerprint
+                    .clone()
+                    .expect("worktree"),
+                worktree_after: entry
+                    .baseline
+                    .worktree_fingerprint
+                    .clone()
+                    .expect("worktree"),
+                selected_paths: entry.payload.paths.clone(),
+                evidence_json: evidence,
+                classification: RecoveryClassification::Failed,
+                verified_at,
+            }),
+            remote: None,
+            verified_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_launch_failure_resolution_is_atomic_and_restart_safe() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        let entry = seed_manual_launch_failure(&db, "old", "EasyGitJob-old").await;
+        let resolution = manual_resolution_for(&entry);
+        db.verify_and_resolve_manual_launch_failure_recovery_entry("old", resolution.clone())
+            .await
+            .expect("manual resolve");
+        assert!(db
+            .load_unresolved_recovery_entries()
+            .await
+            .expect("load")
+            .is_empty());
+        let stored = db
+            .load_recovery_entry("old")
+            .await
+            .expect("load entry")
+            .expect("stored");
+        assert_eq!(stored.phase, RecoveryPhase::Resolved);
+        assert_eq!(stored.recovery_state, RecoveryState::Verified);
+        assert_eq!(
+            stored.recovery_classification,
+            Some(RecoveryClassification::Failed)
+        );
+        assert!(stored.recovery_verification.is_some());
+        assert!(stored.resolved_at.is_some());
+        assert!(stored.recovery_requirements.is_empty());
+        assert!(db
+            .verify_and_resolve_manual_launch_failure_recovery_entry("old", resolution)
+            .await
+            .is_err());
+        db.shutdown().await.expect("shutdown");
+
+        let db_path = root.path().join("data").join("easygit.db");
+        let backups = root.path().join("backups");
+        let reopened =
+            Database::open(&db_path, &backups, MIGRATIONS, StartupMode::Existing).expect("reopen");
+        assert!(reopened
+            .load_unresolved_recovery_entries()
+            .await
+            .expect("load after restart")
+            .is_empty());
+        assert_eq!(
+            reopened
+                .load_recovery_entry("old")
+                .await
+                .expect("load")
+                .expect("entry")
+                .phase,
+            RecoveryPhase::Resolved
+        );
+        reopened.shutdown().await.expect("shutdown reopened");
+    }
+
+    #[tokio::test]
+    async fn normal_resolution_api_cannot_bypass_manual_launch_failure_gate() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        let entry = seed_manual_launch_failure(&db, "old", "EasyGitJob-old").await;
+        let resolution = manual_resolution_for(&entry);
+        assert!(db
+            .verify_and_resolve_recovery_entry("old", resolution)
+            .await
+            .is_err());
+        let stored = db
+            .load_recovery_entry("old")
+            .await
+            .expect("load")
+            .expect("entry");
+        assert_eq!(stored.phase, RecoveryPhase::OutcomeRecorded);
+        assert_eq!(stored.recovery_state, RecoveryState::Blocked);
+        db.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn manual_resolution_rejects_wrong_entry_and_invalid_evidence_without_mutation() {
+        let root = tempdir().expect("tempdir");
+        let db = open_db(root.path()).await;
+        let old_entry = seed_manual_launch_failure(&db, "old", "EasyGitJob-old").await;
+        let _other_entry = seed_manual_launch_failure(&db, "other", "EasyGitJob-other").await;
+        let old_resolution = manual_resolution_for(&old_entry);
+        assert!(db
+            .verify_and_resolve_manual_launch_failure_recovery_entry(
+                "other",
+                old_resolution.clone()
+            )
+            .await
+            .is_err());
+        assert!(db
+            .verify_and_resolve_manual_launch_failure_recovery_entry(
+                "missing",
+                old_resolution.clone()
+            )
+            .await
+            .is_err());
+        let mut wrong_classification = old_resolution;
+        wrong_classification.classification = RecoveryClassification::Succeeded;
+        assert!(db
+            .verify_and_resolve_manual_launch_failure_recovery_entry("old", wrong_classification)
+            .await
+            .is_err());
+        let unresolved = db.load_unresolved_recovery_entries().await.expect("load");
+        assert_eq!(unresolved.len(), 2);
+        for entry in unresolved {
+            assert_eq!(entry.phase, RecoveryPhase::OutcomeRecorded);
+            assert_eq!(entry.recovery_state, RecoveryState::Blocked);
+            assert!(entry.resolved_at.is_none());
+        }
+        db.shutdown().await.expect("shutdown");
     }
 }
 

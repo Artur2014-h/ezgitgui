@@ -7,6 +7,7 @@ mod git_executable;
 #[cfg(windows)]
 mod job_process;
 pub mod limits;
+pub mod local_write;
 #[cfg(windows)]
 use job_process::recover_named_job;
 #[cfg(windows)]
@@ -46,6 +47,7 @@ pub use cancellation::CancellationToken;
 pub use diff::{parse_diff, DiffParseError, DiffParseErrorKind, ParsedDiff};
 pub use error::{CleanupError, GitError, GitErrorKind, OutputStream};
 pub use git_command::GitCommand;
+pub use local_write::CliLocalWriteAdapter;
 pub use path::RepositoryRoot;
 pub use runner::{GitOutput, GitRunner, RunOptions};
 pub use status::{

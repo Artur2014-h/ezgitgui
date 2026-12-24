@@ -121,3 +121,52 @@ Git operations, operation management and IPC use the unified `AppError` envelope
 - Target directory: `src/types/generated/`.
 - Each exported type uses `#[ts(export, export_to = "../../src/types/generated/")]`.
 - `cargo test` regenerates bindings and `ts_contract::tests::generated_typescript_matches_rust_contracts` verifies generated files match the Rust contract output.
+
+## Stage 5.2 — Local Git Write Operations (IPC protocol version 2)
+
+`IPC_PROTOCOL_VERSION` is bumped from `1` to `2`. Read-only Stage 4 commands remain at their existing names/contracts; `GetOperationResponse` gains a required `writeResult: WriteOperationResultDto | null` field.
+
+### Commands
+
+- `git_preflight_write`:
+  - Request `PreflightWriteRequest`: `{ repositoryPath, operation: "stage" | "unstage" | "commit", paths: string[], message?: string | null }` (`deny_unknown_fields`, camelCase).
+  - Response `PreflightWriteResponse`: `{ snapshotHash, paths, admissionState: AdmissionStateDto, commitMessageRequired }`.
+  - Snapshot/path/message preconditions are validated; no journal entry or Git write process is created.
+- `git_get_repository_state`:
+  - Request `GetRepositoryStateRequest`: `{ repositoryPath }`.
+  - Response `RepositoryStateResponse`: `{ admissionState, recoveryRequired, writeAllowed, recoveryIssues: RecoveryIssueDto[] }`.
+  - `RecoveryIssueDto = { recoveryId, kind: RecoveryIssueKindDto, reasonCode: RecoveryReasonCodeDto, eligibleForManualResolution }`; only safe codes/IDs are exposed (no paths, hashes, stderr, ProcessConfirmation JSON or evidence). Eligibility is advisory; backend revalidates every manual request.
+- `git_start_stage` / `git_start_unstage`:
+  - Request `{ repositoryPath, snapshotHash, paths: string[] }`.
+  - Response `StartGitOperationResponse`: `{ operationId, state: "running" }`.
+  - `paths` are explicit file-level paths only; Stage includes explicitly selected untracked files; no Stage All.
+- `git_start_commit`:
+  - Request `{ repositoryPath, snapshotHash, message }`.
+  - Message is UTF-8, non-blank, <=64 KiB, no NUL; transferred to Git through stdin (`git commit -F -`).
+  - Hooks remain enabled; signing follows existing Git configuration; no `--no-verify`/signing override.
+- `git_get_operation` response adds:
+  - `writeResult: WriteOperationResultDto | null`;
+  - `WriteOperationResultDto = { operationId, kind, outcome, recoveryRequired, changedPaths, unchangedPaths, commitOid, errorCode }`;
+  - `WriteOperationKindDto = "stage" | "unstage" | "commit"`;
+  - `WriteOutcomeDto = "succeeded" | "partiallySucceeded" | "failed" | "cancelled" | "unconfirmed"`.
+- `OperationStatusDto` remains `"running" | "cancelling" | "succeeded" | "failed" | "cancelled"`; an unconfirmed write is a failed operation with `writeResult.outcome = "unconfirmed"` and `WRITE_OUTCOME_UNCONFIRMED`.
+- `AdmissionStateDto = "open" | "blockedByUnconfirmed" | "recovering" | "starting" | "uncertainAdmission" | "closing"`.
+
+### Stage 5.2.7 — Manual Recovery Resolution (IPC protocol remains 2)
+
+- `git_resolve_manual_recovery`:
+  - Request `ResolveManualRecoveryRequest`: `{ repositoryPath: string, recoveryId: string }` (`deny_unknown_fields`, camelCase). Frontend cannot submit evidence, classification, baseline, hashes, ProcessConfirmation or outcome; backend performs inspection and evidence construction.
+  - Response `ResolveManualRecoveryResponse`: `{ recoveryId, status: "resolved" | "stillBlocked" | "uncertain", reasonCode: RecoveryReasonCodeDto | null, admissionState: AdmissionStateDto, recoveryRequired, writeAllowed, remainingIssues: RecoveryIssueDto[] }`.
+  - `resolved` is reported only after atomic DB resolution ACK and authoritative journal refresh; `stillBlocked` keeps the block; `uncertain` on timeout/lost ACK never reports success and never auto-retries. Requests returning expected business refusals keep the block and expose only safe reason codes.
+  - `RecoveryIssueKindDto = "stage" | "unstage" | "discard" | "commit" | "fetch" | "push" | "pull"`.
+  - `RecoveryReasonCodeDto` values: `RECOVERY_ENTRY_NOT_FOUND`, `RECOVERY_ENTRY_INELIGIBLE`, `RECOVERY_IDENTITY_MISMATCH`, `RECOVERY_WORKTREE_MISMATCH`, `RECOVERY_BASELINE_MISMATCH`, `RECOVERY_EVIDENCE_INSUFFICIENT`, `RECOVERY_LOCK_ARTIFACTS_PRESENT`, `RECOVERY_INSPECTION_IN_PROGRESS`, `RECOVERY_RESOLUTION_UNCERTAIN`.
+  - Manual resolution supports only Stage/Unstage/Commit entries matching the strict manual evidence contract; all other entries remain blocked.
+
+Write requests never accept Git argv, refs, environment variables or pathspec magic. Discard and Stage All have no IPC commands.
+
+### Operation semantics
+
+- Global `OperationRegistry` limit remains 4 active operations. Repository admission is exclusive per common Git directory, so linked worktrees sharing one common directory conflict while independent repositories may run in parallel.
+- Preflight/reservation occurs before durable journal prepare; any uncertainty after prepare remains fail-closed/blocked and no process replay occurs.
+- Cancellation is a request: the actual terminal result is derived from trusted process confirmation plus Git postcondition verification. A commit that actually succeeded can be reported `succeeded` after a cancel request.
+- Write operation results never include commit messages, raw stderr/stdout, file contents, credentials or absolute paths.

@@ -14,9 +14,6 @@ export interface ToolbarOperationState {
 
 export interface ChangesToolbarProps {
   repositoryPath: string;
-  repositoryDraft: string;
-  onRepositoryDraftChange: (value: string) => void;
-  onLoadRepository: () => void;
   onRefresh: () => void;
   diffMode: DiffViewMode;
   onDiffModeChange: (mode: DiffViewMode) => void;
@@ -26,9 +23,6 @@ export interface ChangesToolbarProps {
 
 export function ChangesToolbar({
   repositoryPath,
-  repositoryDraft,
-  onRepositoryDraftChange,
-  onLoadRepository,
   onRefresh,
   diffMode,
   onDiffModeChange,
@@ -48,42 +42,6 @@ export function ChangesToolbar({
         </div>
 
         <div className={styles.toolbarControls}>
-          <form
-            className={styles.repositoryForm}
-            onSubmit={(event) => {
-              event.preventDefault();
-              onLoadRepository();
-            }}
-          >
-            <label
-              htmlFor="changes-repository-input"
-              className={styles.repositoryLabel}
-            >
-              {t('changes.repositoryLabel')}
-            </label>
-            <div className={styles.repositoryRow}>
-              <input
-                id="changes-repository-input"
-                className={styles.repositoryInput}
-                type="text"
-                value={repositoryDraft}
-                placeholder={t('changes.repositoryPlaceholder')}
-                onChange={(event) =>
-                  onRepositoryDraftChange(event.target.value)
-                }
-                spellCheck={false}
-                autoComplete="off"
-              />
-              <button
-                type="submit"
-                className="button button--secondary"
-                disabled={repositoryDraft.trim().length === 0}
-              >
-                {t('changes.repositoryLoad')}
-              </button>
-            </div>
-          </form>
-
           <button
             type="button"
             className="button button--secondary"

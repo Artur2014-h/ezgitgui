@@ -7,6 +7,7 @@ import {
   useState,
   type FocusEvent,
   type KeyboardEvent,
+  type ReactNode,
   type UIEvent,
 } from 'react';
 
@@ -28,7 +29,13 @@ export interface ChangesFileListProps {
   files: ChangedFileDto[];
   selectedPath: string | null;
   onSelect: (file: ChangedFileDto) => void;
+  checkedPaths?: ReadonlySet<string>;
+  disabledPaths?: ReadonlySet<string>;
+  onToggleCheck?: (path: string) => void;
+  headerAction?: ReactNode;
 }
+
+const EMPTY_CHECKED_PATHS: ReadonlySet<string> = new Set();
 
 function estimateRowHeight(file: ChangedFileDto): number {
   return file.originalPath ? ESTIMATED_RENAME_ROW_HEIGHT : ESTIMATED_ROW_HEIGHT;
@@ -74,6 +81,10 @@ export const ChangesFileList = memo(function ChangesFileList({
   files,
   selectedPath,
   onSelect,
+  checkedPaths = EMPTY_CHECKED_PATHS,
+  disabledPaths = EMPTY_CHECKED_PATHS,
+  onToggleCheck,
+  headerAction,
 }: ChangesFileListProps) {
   const { t } = useI18n();
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -99,8 +110,9 @@ export const ChangesFileList = memo(function ChangesFileList({
         file,
         name: basename(file.path),
         badges: fileStatusBadges(file),
+        checked: checkedPaths.has(file.path),
       })),
-    [files],
+    [files, checkedPaths],
   );
 
   const indexByPath = useMemo(() => {
@@ -381,9 +393,12 @@ export const ChangesFileList = memo(function ChangesFileList({
         <h2 id="changes-file-list-title" className={styles.panelTitle}>
           {t('changes.listLabel')}
         </h2>
-        <span className={styles.fileCount} aria-label={String(files.length)}>
-          {files.length}
-        </span>
+        <div className={styles.panelHeaderMeta}>
+          {headerAction}
+          <span className={styles.fileCount} aria-label={String(files.length)}>
+            {files.length}
+          </span>
+        </div>
       </div>
       <div
         ref={viewportRef}
@@ -414,6 +429,8 @@ export const ChangesFileList = memo(function ChangesFileList({
                 selected={entry.file.path === selectedPath}
                 t={t}
                 onSelect={onSelect}
+                onToggleCheck={onToggleCheck}
+                selectionDisabled={disabledPaths.has(entry.file.path)}
                 onFocus={handleItemFocus}
                 onKeyDown={handleItemKeyDown}
                 onMeasure={handleMeasure}

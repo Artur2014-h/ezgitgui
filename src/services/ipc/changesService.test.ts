@@ -9,6 +9,7 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   cancelGitOperation,
   getGitOperation,
+  resolveManualRecovery,
   startGitFileDiff,
   startGitStatus,
 } from './changesService';
@@ -80,6 +81,7 @@ describe('Git changes IPC service', () => {
         ],
       },
       fileDiff: null,
+      writeResult: null,
       error: null,
     });
     const response = await getGitOperation('7');
@@ -104,6 +106,34 @@ describe('Git changes IPC service', () => {
     });
   });
 
+  it('invokes manual recovery with only repository path and recovery id', async () => {
+    mockedInvoke.mockResolvedValue({
+      recoveryId: 'old-1',
+      status: 'stillBlocked',
+      reasonCode: 'RECOVERY_BASELINE_MISMATCH',
+      admissionState: 'blockedByUnconfirmed',
+      recoveryRequired: true,
+      writeAllowed: false,
+      remainingIssues: [
+        {
+          recoveryId: 'old-1',
+          kind: 'stage',
+          reasonCode: 'RECOVERY_EVIDENCE_INSUFFICIENT',
+          eligibleForManualResolution: true,
+        },
+      ],
+    });
+    const response = await resolveManualRecovery('C:/repo', 'old-1');
+    expect(response.status).toBe('stillBlocked');
+    expect(response.reasonCode).toBe('RECOVERY_BASELINE_MISMATCH');
+    expect(mockedInvoke).toHaveBeenCalledWith('git_resolve_manual_recovery', {
+      request: {
+        repositoryPath: 'C:/repo',
+        recoveryId: 'old-1',
+      },
+    });
+  });
+
   it('rejects invalid response guards safely', async () => {
     mockedInvoke.mockResolvedValue({ operationId: 7, state: 'running' });
     await expect(startGitStatus('C:/repo')).rejects.toMatchObject({
@@ -117,6 +147,7 @@ describe('Git changes IPC service', () => {
       sequence: 1,
       status: { files: [{ path: 'x' }] },
       fileDiff: null,
+      writeResult: null,
       error: null,
     });
     await expect(getGitOperation('7')).rejects.toMatchObject({

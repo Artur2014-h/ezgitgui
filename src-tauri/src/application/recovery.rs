@@ -1,6 +1,6 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,9 +9,10 @@ use crate::application::csp_rng::ConfirmationToken;
 use crate::application::durable_launch::{DurableJob, DurableLaunchRequest, DurableLauncher};
 use crate::application::ports::BoxFuture;
 use crate::domain::recovery::{
-    AcknowledgementState, NewRecoveryEntry, OperationOutcome, ProcessConfirmation,
-    RecoveryJournalEntry, RecoveryPhase, RecoveryRequirement, RecoveryResolution,
-    RepositoryAdmissionState,
+    AcknowledgementState, ConfirmationMethod, ConfirmedProcessState, NewRecoveryEntry,
+    OperationOutcome, ProcessConfirmation, ProcessState, RecoveryJournalEntry, RecoveryPhase,
+    RecoveryRequirement, RecoveryResolution, RecoveryState as JournalRecoveryState,
+    RepositoryAdmissionState, LAUNCH_FAILURE_VERIFICATION_REQUIRED,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +82,12 @@ pub trait RecoveryJournalStore: Send + Sync {
         resolution: RecoveryResolution,
     ) -> BoxFuture<'a, Result<(), RecoveryStoreError>>;
 
+    fn verify_and_resolve_manual_launch_failure_recovery_entry<'a>(
+        &'a self,
+        operation_id: String,
+        resolution: RecoveryResolution,
+    ) -> BoxFuture<'a, Result<(), RecoveryStoreError>>;
+
     fn acknowledge_entry<'a>(
         &'a self,
         operation_id: String,
@@ -89,6 +96,11 @@ pub trait RecoveryJournalStore: Send + Sync {
     fn load_unresolved<'a>(
         &'a self,
     ) -> BoxFuture<'a, Result<Vec<RecoveryJournalEntry>, RecoveryStoreError>>;
+
+    fn load_entry<'a>(
+        &'a self,
+        operation_id: String,
+    ) -> BoxFuture<'a, Result<Option<RecoveryJournalEntry>, RecoveryStoreError>>;
 }
 
 pub(crate) const DEFAULT_PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -108,6 +120,8 @@ pub enum AdmissionError {
     JournalTimeout,
     JournalFailed(String),
     LaunchFailed(String),
+    ManualRecoveryInProgress,
+    ManualRecoveryStale,
 }
 
 impl fmt::Display for AdmissionError {
@@ -130,6 +144,12 @@ impl fmt::Display for AdmissionError {
                 write!(formatter, "recovery journal prepare failed: {message}")
             }
             Self::LaunchFailed(message) => write!(formatter, "durable launch failed: {message}"),
+            Self::ManualRecoveryInProgress => {
+                formatter.write_str("manual recovery inspection is already active")
+            }
+            Self::ManualRecoveryStale => {
+                formatter.write_str("manual recovery reservation is stale or no longer active")
+            }
         }
     }
 }
@@ -157,10 +177,34 @@ impl AdmissionReservation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManualRecoveryReservation {
+    repository_key: String,
+    target_operation_id: String,
+    request_id: String,
+}
+
+impl ManualRecoveryReservation {
+    pub(crate) fn repository_key(&self) -> &str {
+        &self.repository_key
+    }
+
+    pub(crate) fn target_operation_id(&self) -> &str {
+        &self.target_operation_id
+    }
+
+    pub(crate) fn request_id(&self) -> &str {
+        &self.request_id
+    }
+}
+
 #[derive(Debug, Default)]
 struct RecoveryState {
     unresolved: HashMap<String, Vec<RecoveryJournalEntry>>,
     admissions: HashMap<String, RepositoryAdmissionState>,
+    prepare_started: HashSet<String>,
+    manual_recovery: HashMap<String, ManualRecoveryReservation>,
+    manual_db_started: HashSet<String>,
     closing: bool,
 }
 
@@ -230,45 +274,25 @@ impl RecoveryState {
         repositories.sort();
         repositories.dedup();
         for repository in repositories {
-            let existing = self.admissions.get(&repository).cloned();
-            match existing {
-                Some(RepositoryAdmissionState::Starting { .. })
-                | Some(RepositoryAdmissionState::UncertainAdmission { .. }) => {}
-                _ => {
-                    let next = if let Some(existing) = self.admissions.get(&repository).cloned() {
-                        match existing {
-                            RepositoryAdmissionState::Recovering { .. } => {
-                                let pending = self.pending_ids(&repository);
-                                if pending.is_empty() {
-                                    RepositoryAdmissionState::Open
-                                } else {
-                                    RepositoryAdmissionState::BlockedByUnconfirmed {
-                                        pending_operation_ids: pending,
-                                    }
-                                }
-                            }
-                            _ => RepositoryAdmissionState::Open,
-                        }
-                    } else {
-                        RepositoryAdmissionState::Open
-                    };
-                    let final_state = if next == RepositoryAdmissionState::Open {
-                        let pending = self.pending_ids(&repository);
-                        if pending.is_empty() {
-                            RepositoryAdmissionState::Open
-                        } else {
-                            RepositoryAdmissionState::BlockedByUnconfirmed {
-                                pending_operation_ids: pending,
-                            }
-                        }
-                    } else {
-                        next
-                    };
-                    if final_state == RepositoryAdmissionState::Open {
-                        self.admissions.remove(&repository);
-                    } else {
-                        self.admissions.insert(repository, final_state);
-                    }
+            let pending = self.pending_ids(&repository);
+            let next = match self.admissions.get(&repository).cloned() {
+                // A live pre-journal reservation remains active only while the
+                // authoritative journal has no unresolved entry for it.
+                Some(RepositoryAdmissionState::Starting { .. }) if pending.is_empty() => {
+                    self.admissions.get(&repository).cloned()
+                }
+                Some(RepositoryAdmissionState::Closing) => Some(RepositoryAdmissionState::Closing),
+                _ if pending.is_empty() => None,
+                _ => Some(RepositoryAdmissionState::BlockedByUnconfirmed {
+                    pending_operation_ids: pending,
+                }),
+            };
+            match next {
+                Some(state) => {
+                    self.admissions.insert(repository, state);
+                }
+                None => {
+                    self.admissions.remove(&repository);
                 }
             }
         }
@@ -403,14 +427,19 @@ impl RecoveryService {
     pub fn begin_closing(&self) {
         let mut state = self.lock_state();
         state.closing = true;
+        state.manual_recovery.clear();
+        state.manual_db_started.clear();
         for admission in state.admissions.values_mut() {
             *admission = RepositoryAdmissionState::Closing;
         }
     }
 
-    /// Replaces the in-memory projection with entries freshly loaded from the
-    /// durable journal. Uncertain/Starting reservations are never cleared
-    /// automatically.
+    /// Replaces the in-memory admission projection with the authoritative
+    /// unresolved set loaded from the durable journal. Active pre-journal
+    /// reservations remain `Starting` only while no durable unresolved entry
+    /// exists; `BlockedByUnconfirmed`, `Recovering` and `UncertainAdmission`
+    /// reconcile to `Open` only when the durable journal proves there are no
+    /// unresolved entries for that repository, otherwise they stay blocked.
     pub fn refresh_entries(&self, entries: Vec<RecoveryJournalEntry>) {
         self.lock_state().refresh_projection(entries);
     }
@@ -444,6 +473,23 @@ impl RecoveryService {
         self.lock_state().mark_active_uncertain(reason);
     }
 
+    /// Reconciles a blocked or uncertain repository against the authoritative
+    /// durable journal before a new operation attempts reservation. This never
+    /// replays a previous operation and never clears a repository that still
+    /// has an unresolved journal entry.
+    pub(crate) async fn reconcile_before_new_operation(
+        &self,
+        repository_key: &str,
+    ) -> Result<(), AdmissionError> {
+        match self.admission_state(repository_key) {
+            RepositoryAdmissionState::BlockedByUnconfirmed { .. }
+            | RepositoryAdmissionState::UncertainAdmission { .. } => {
+                self.refresh_from_journal().await
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Atomically reserves exclusive admission for a repository operation.
     /// Fails closed if any unresolved journal entry, active reservation or
     /// uncertain admission exists for the repository.
@@ -460,6 +506,9 @@ impl RecoveryService {
         let mut state = self.lock_state();
         if state.closing {
             return Err(AdmissionError::Closing);
+        }
+        if state.manual_recovery.contains_key(repository_key) {
+            return Err(AdmissionError::ManualRecoveryInProgress);
         }
         let current = state.admission_for(repository_key);
         if !current.is_open() {
@@ -486,6 +535,241 @@ impl RecoveryService {
         })
     }
 
+    /// Reserves repository admission for a preflight that must complete before
+    /// the durable recovery journal is written. The reservation is held until
+    /// either the journal prepare is attempted, or a safe pre-journal abort.
+    pub(crate) fn reserve_for_preflight(
+        &self,
+        repository_key: &str,
+        operation_id: &str,
+    ) -> Result<AdmissionReservation, AdmissionError> {
+        self.try_reserve(repository_key, operation_id)
+    }
+
+    pub(crate) fn try_reserve_manual_recovery(
+        &self,
+        repository_key: &str,
+        target_operation_id: &str,
+    ) -> Result<ManualRecoveryReservation, AdmissionError> {
+        if repository_key.is_empty() || target_operation_id.is_empty() {
+            return Err(AdmissionError::InvalidReservation);
+        }
+        let token = ConfirmationToken::generate().map_err(|_| AdmissionError::RandomUnavailable)?;
+        let request_id = token.as_hex();
+        let mut state = self.lock_state();
+        if state.closing {
+            return Err(AdmissionError::Closing);
+        }
+        if state.manual_recovery.contains_key(repository_key) {
+            return Err(AdmissionError::ManualRecoveryInProgress);
+        }
+        match state.admission_for(repository_key) {
+            RepositoryAdmissionState::BlockedByUnconfirmed {
+                pending_operation_ids,
+            } if pending_operation_ids
+                .iter()
+                .any(|operation_id| operation_id == target_operation_id) => {}
+            other => return Err(AdmissionError::Blocked(other)),
+        }
+        let reservation = ManualRecoveryReservation {
+            repository_key: repository_key.to_owned(),
+            target_operation_id: target_operation_id.to_owned(),
+            request_id,
+        };
+        state
+            .manual_recovery
+            .insert(repository_key.to_owned(), reservation.clone());
+        Ok(reservation)
+    }
+
+    fn manual_reservation_matches(
+        state: &RecoveryState,
+        reservation: &ManualRecoveryReservation,
+    ) -> bool {
+        matches!(
+            state.manual_recovery.get(&reservation.repository_key),
+            Some(current) if current == reservation
+        )
+    }
+
+    pub(crate) fn validate_manual_recovery_reservation(
+        &self,
+        reservation: &ManualRecoveryReservation,
+    ) -> Result<(), AdmissionError> {
+        let state = self.lock_state();
+        if state.closing || !Self::manual_reservation_matches(&state, reservation) {
+            return Err(AdmissionError::ManualRecoveryStale);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn abort_manual_recovery_before_db(
+        &self,
+        reservation: &ManualRecoveryReservation,
+    ) -> Result<(), AdmissionError> {
+        let mut state = self.lock_state();
+        if state.closing
+            || !Self::manual_reservation_matches(&state, reservation)
+            || state.manual_db_started.contains(reservation.request_id())
+        {
+            return Err(AdmissionError::ManualRecoveryStale);
+        }
+        state.manual_recovery.remove(&reservation.repository_key);
+        Ok(())
+    }
+
+    pub(crate) fn mark_manual_recovery_db_started(
+        &self,
+        reservation: &ManualRecoveryReservation,
+    ) -> Result<(), AdmissionError> {
+        let mut state = self.lock_state();
+        if state.closing || !Self::manual_reservation_matches(&state, reservation) {
+            return Err(AdmissionError::ManualRecoveryStale);
+        }
+        state
+            .manual_db_started
+            .insert(reservation.request_id.clone());
+        Ok(())
+    }
+
+    pub(crate) fn release_manual_recovery_reservation(
+        &self,
+        reservation: &ManualRecoveryReservation,
+    ) {
+        let mut state = self.lock_state();
+        if Self::manual_reservation_matches(&state, reservation) {
+            state.manual_recovery.remove(&reservation.repository_key);
+            state.manual_db_started.remove(reservation.request_id());
+        }
+    }
+
+    pub(crate) fn mark_manual_recovery_uncertain(
+        &self,
+        reservation: &ManualRecoveryReservation,
+        reason: &str,
+    ) {
+        let mut state = self.lock_state();
+        if state.closing || !Self::manual_reservation_matches(&state, reservation) {
+            return;
+        }
+        state.manual_recovery.remove(&reservation.repository_key);
+        state.manual_db_started.remove(reservation.request_id());
+        state.admissions.insert(
+            reservation.repository_key.clone(),
+            RepositoryAdmissionState::UncertainAdmission {
+                operation_id: reservation.request_id.clone(),
+                reason: reason.to_owned(),
+            },
+        );
+    }
+
+    /// Performs the durable unresolved-entry check after taking the
+    /// reservation and outside the admission mutex. Any unresolved entry for
+    /// the repository keeps it blocked. Read failures become uncertain.
+    pub(crate) async fn verify_durable_open(
+        &self,
+        reservation: &AdmissionReservation,
+    ) -> Result<(), AdmissionError> {
+        let journal = self
+            .journal
+            .clone()
+            .ok_or(AdmissionError::JournalUnavailable)?;
+        match tokio::time::timeout(self.prepare_timeout, journal.load_unresolved()).await {
+            Ok(Ok(entries)) => {
+                let pending_operation_ids: Vec<String> = entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.repository_key == reservation.repository_key
+                            && entry.phase != RecoveryPhase::Resolved
+                    })
+                    .map(|entry| entry.operation_id.clone())
+                    .collect();
+                let has_pending = !pending_operation_ids.is_empty();
+                let mut state = self.lock_state();
+                if state.closing || !Self::reservation_matches(&state, reservation) {
+                    return Err(AdmissionError::StaleReservation);
+                }
+                if has_pending {
+                    let blocked = RepositoryAdmissionState::BlockedByUnconfirmed {
+                        pending_operation_ids,
+                    };
+                    state
+                        .admissions
+                        .insert(reservation.repository_key.clone(), blocked.clone());
+                    state.prepare_started.remove(&reservation.operation_id);
+                    return Err(AdmissionError::Blocked(blocked));
+                }
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                self.fail_prepare_uncertain(
+                    reservation,
+                    format!("durable recovery check failed: {error}"),
+                )?;
+                Err(AdmissionError::JournalFailed(error.to_string()))
+            }
+            Err(_) => {
+                self.fail_prepare_uncertain(
+                    reservation,
+                    "durable recovery check acknowledgement timed out".to_owned(),
+                )?;
+                Err(AdmissionError::JournalTimeout)
+            }
+        }
+    }
+
+    /// Marks that the journal prepare command is about to be sent. After this
+    /// point the reservation can no longer be safely aborted back to Open.
+    pub(crate) fn mark_prepare_started(
+        &self,
+        reservation: &AdmissionReservation,
+    ) -> Result<(), AdmissionError> {
+        let mut state = self.lock_state();
+        if state.closing || !Self::reservation_matches(&state, reservation) {
+            return Err(AdmissionError::StaleReservation);
+        }
+        state
+            .prepare_started
+            .insert(reservation.operation_id.clone());
+        Ok(())
+    }
+
+    /// Safely releases a reservation after caller-side request construction
+    /// failed but before any journal prepare command was sent to the DB Actor.
+    /// Caller must not have issued any durable write for this reservation.
+    pub(crate) fn abort_before_journal_prepare(
+        &self,
+        reservation: &AdmissionReservation,
+    ) -> Result<(), AdmissionError> {
+        let mut state = self.lock_state();
+        if state.closing || !Self::reservation_matches(&state, reservation) {
+            return Err(AdmissionError::StaleReservation);
+        }
+        state.prepare_started.remove(&reservation.operation_id);
+        state.admissions.remove(&reservation.repository_key);
+        Ok(())
+    }
+
+    /// Safely releases a reservation only when no journal command was sent.
+    pub(crate) fn abort_pre_journal(
+        &self,
+        reservation: &AdmissionReservation,
+    ) -> Result<(), AdmissionError> {
+        let mut state = self.lock_state();
+        if !Self::reservation_matches(&state, reservation)
+            || state.prepare_started.contains(&reservation.operation_id)
+        {
+            return Err(AdmissionError::StaleReservation);
+        }
+        if matches!(
+            state.admissions.get(&reservation.repository_key),
+            Some(RepositoryAdmissionState::Starting { .. })
+        ) {
+            state.admissions.remove(&reservation.repository_key);
+        }
+        Ok(())
+    }
+
     fn reservation_matches(state: &RecoveryState, reservation: &AdmissionReservation) -> bool {
         matches!(
             state.admissions.get(&reservation.repository_key),
@@ -505,6 +789,7 @@ impl RecoveryService {
         if state.closing || !Self::reservation_matches(&state, reservation) {
             return Err(AdmissionError::StaleReservation);
         }
+        state.prepare_started.remove(&reservation.operation_id);
         state.admissions.insert(
             reservation.repository_key.clone(),
             RepositoryAdmissionState::Recovering {
@@ -523,6 +808,7 @@ impl RecoveryService {
         if state.closing || !Self::reservation_matches(&state, reservation) {
             return Err(AdmissionError::StaleReservation);
         }
+        state.prepare_started.remove(&reservation.operation_id);
         state.admissions.insert(
             reservation.repository_key.clone(),
             RepositoryAdmissionState::UncertainAdmission {
@@ -531,6 +817,95 @@ impl RecoveryService {
             },
         );
         Ok(())
+    }
+
+    /// Completes the durable launch protocol for a reservation that has
+    /// already completed preflight and been marked as preparing the journal.
+    pub(crate) async fn launch_reserved(
+        &self,
+        reservation: &AdmissionReservation,
+        launcher: &DurableLauncher,
+        request: DurableLaunchRequest,
+    ) -> Result<DurableJob, AdmissionError> {
+        if request.repository_key != reservation.repository_key
+            || request.operation_id != reservation.operation_id
+        {
+            return Err(AdmissionError::InvalidReservation);
+        }
+        {
+            let state = self.lock_state();
+            if state.closing || !Self::reservation_matches(&state, reservation) {
+                return Err(AdmissionError::StaleReservation);
+            }
+            if !state.prepare_started.contains(&reservation.operation_id) {
+                return Err(AdmissionError::StaleReservation);
+            }
+        }
+        let journal = self
+            .journal
+            .clone()
+            .ok_or(AdmissionError::JournalUnavailable)?;
+        let prepared = match launcher.prepare_request(request) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = self.abort_before_journal_prepare(reservation);
+                return Err(AdmissionError::LaunchFailed(error.to_string()));
+            }
+        };
+        let prepare_future = journal.prepare_entry(prepared.entry.clone());
+        let outcome = tokio::time::timeout(self.prepare_timeout, prepare_future).await;
+        match outcome {
+            Err(_) => {
+                let _ = self.fail_prepare_uncertain(
+                    reservation,
+                    "journal prepare acknowledgement timed out".to_owned(),
+                );
+                return Err(AdmissionError::JournalTimeout);
+            }
+            Ok(Err(error)) => {
+                let message = error.to_string();
+                let _ = self.fail_prepare_uncertain(
+                    reservation,
+                    format!("journal prepare failed: {message}"),
+                );
+                return Err(AdmissionError::JournalFailed(message));
+            }
+            Ok(Ok(())) => {}
+        }
+        self.confirm_prepare_accepted(reservation)?;
+        match launcher.launch_prepared(prepared).await {
+            Ok(job) => Ok(job),
+            Err(error) => {
+                let _ = self.refresh_from_journal().await;
+                Err(AdmissionError::LaunchFailed(error.to_string()))
+            }
+        }
+    }
+
+    fn mark_repository_uncertain(&self, repository_key: &str, operation_id: &str, reason: &str) {
+        let mut state = self.lock_state();
+        if state.closing {
+            return;
+        }
+        let matches_active = match state.admissions.get(repository_key) {
+            Some(RepositoryAdmissionState::Starting {
+                operation_id: current,
+                ..
+            }) => current == operation_id,
+            Some(RepositoryAdmissionState::Recovering { operation_ids }) => {
+                operation_ids.iter().any(|id| id == operation_id)
+            }
+            _ => false,
+        };
+        if matches_active {
+            state.admissions.insert(
+                repository_key.to_owned(),
+                RepositoryAdmissionState::UncertainAdmission {
+                    operation_id: operation_id.to_owned(),
+                    reason: reason.to_owned(),
+                },
+            );
+        }
     }
 
     /// Executes the H5 admission protocol: reserve under mutex, await durable
@@ -582,18 +957,40 @@ impl RecoveryService {
     }
 
     /// Completes an admitted job and reconciles the projection with SQLite.
-    #[allow(dead_code)]
+    /// A completion timeout is an uncertain admission; the journal remains the
+    /// durable source of truth and no automatic retry/replay is performed.
     pub(crate) async fn complete_admitted_job(
         &self,
+        repository_key: &str,
+        operation_id: &str,
         job: DurableJob,
         outcome: OperationOutcome,
         resolution: RecoveryResolution,
     ) -> Result<(), AdmissionError> {
-        let completion = job.complete(outcome, resolution).await;
+        let completion =
+            match tokio::time::timeout(self.prepare_timeout, job.complete(outcome, resolution))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.mark_repository_uncertain(
+                        repository_key,
+                        operation_id,
+                        "durable completion acknowledgement timed out",
+                    );
+                    let _ = self.refresh_from_journal().await;
+                    return Err(AdmissionError::JournalTimeout);
+                }
+            };
         let refresh = self.refresh_from_journal().await;
         match completion {
             Ok(()) => refresh,
             Err(error) => {
+                self.mark_repository_uncertain(
+                    repository_key,
+                    operation_id,
+                    "durable completion failed; recovery verification required",
+                );
                 let _ = refresh;
                 Err(AdmissionError::LaunchFailed(error.to_string()))
             }
@@ -639,10 +1036,17 @@ impl Default for StartupInspectionLimits {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StartupInspectionReport {
+    /// Entries that entered a bounded local inspection/assessment branch.
     pub considered: usize,
+    /// Trusted process confirmations newly persisted during this startup pass.
     pub confirmed: usize,
+    /// Entries ineligible for local inspection or outside the inspection budget.
     pub skipped: usize,
+    /// Eligible local process inspections that returned invalid/unconfirmed evidence.
     pub failed: usize,
+    /// Launch-failure entries assessed and intentionally left blocked pending
+    /// separate recovery verification evidence (never auto-resolved).
+    pub launch_failures_blocked: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,10 +1073,98 @@ impl fmt::Display for RecoveryStartupError {
 
 impl std::error::Error for RecoveryStartupError {}
 
+fn has_launch_failure_requirement(entry: &RecoveryJournalEntry) -> bool {
+    entry
+        .recovery_requirements
+        .iter()
+        .any(|requirement| requirement.code == LAUNCH_FAILURE_VERIFICATION_REQUIRED)
+}
+
+fn is_launch_failure_assessment_candidate(entry: &RecoveryJournalEntry) -> bool {
+    has_launch_failure_requirement(entry)
+        && entry.phase == RecoveryPhase::OutcomeRecorded
+        && entry.process_state == ProcessState::NotCreated
+}
+
+fn validate_not_created_launch_failure(entry: &RecoveryJournalEntry) -> Result<(), &'static str> {
+    if entry.recovery_state != JournalRecoveryState::Blocked {
+        return Err("launch-failure entry is not in blocked recovery state");
+    }
+    if !matches!(
+        entry.outcome,
+        Some(OperationOutcome::Failed | OperationOutcome::Unconfirmed)
+    ) {
+        return Err("launch-failure outcome is not a failed/unconfirmed terminal outcome");
+    }
+    if entry.process_confirmed_at.is_none() {
+        return Err("launch-failure process confirmation timestamp is missing");
+    }
+    let confirmation = entry
+        .process_confirmation
+        .as_ref()
+        .ok_or("launch-failure entry lacks a trusted process confirmation")?;
+    confirmation
+        .validate()
+        .map_err(|_| "stored launch-failure process confirmation is invalid")?;
+    if confirmation.state() != ConfirmedProcessState::NotCreated
+        || confirmation.method() != ConfirmationMethod::NoProcessCreated
+        || !confirmation.is_confirmed_terminal_or_not_created()
+    {
+        return Err("launch-failure process confirmation does not prove not-created");
+    }
+    if entry.process_pid.is_some()
+        || entry.process_created_at.is_some()
+        || entry.session_id.is_some()
+    {
+        return Err("not-created launch-failure entry contains process identity fields");
+    }
+    if let Some(job_name) = confirmation.job_name() {
+        if job_name != entry.job_name {
+            return Err("not-created confirmation job name does not match journal entry");
+        }
+    }
+    Ok(())
+}
+
+fn local_job_inspection_target(entry: &RecoveryJournalEntry) -> Option<LocalInspectionTarget> {
+    if entry.process_confirmation.is_some()
+        || !matches!(
+            entry.phase,
+            RecoveryPhase::ProcessAssigned
+                | RecoveryPhase::ResumeAuthorized
+                | RecoveryPhase::OutcomeRecorded
+        )
+        || !matches!(
+            entry.process_state,
+            ProcessState::SuspendedInJob
+                | ProcessState::Running
+                | ProcessState::TerminateRequested
+                | ProcessState::Unknown
+        )
+    {
+        return None;
+    }
+    let pid = entry.process_pid.filter(|pid| *pid > 0)?;
+    let created_at = entry
+        .process_created_at
+        .as_ref()
+        .filter(|created| !created.is_empty())?
+        .clone();
+    let session_id = entry.session_id?;
+    Some(LocalInspectionTarget {
+        job_name: entry.job_name.clone(),
+        pid,
+        created_at,
+        session_id,
+    })
+}
+
 /// Bounded local inspection performed at startup after journal blocks are
-/// restored. Only trusted confirmations from the local job inspector are
-/// persisted; no process is terminated, no remote/network verification is
-/// attempted and no entry is auto-resolved.
+/// restored. Existing trusted launch-failure confirmations are validated and
+/// explicitly left blocked because H4 forbids auto-resolving launch failures.
+/// Only missing process confirmations with a recoverable local job/process
+/// identity are inspected and persisted; no process is terminated, no remote
+/// verification is attempted and no entry is auto-resolved.
 pub async fn run_startup_local_inspection(
     journal: Arc<dyn RecoveryJournalStore>,
     entries: &[RecoveryJournalEntry],
@@ -682,21 +1174,48 @@ pub async fn run_startup_local_inspection(
     let started = Instant::now();
     let mut report = StartupInspectionReport::default();
     for entry in entries {
-        if entry.phase == RecoveryPhase::Resolved || entry.process_confirmation.is_some() {
+        if entry.phase == RecoveryPhase::Resolved {
             continue;
         }
-        let (Some(pid), Some(created_at), Some(session_id)) = (
-            entry.process_pid,
-            entry.process_created_at.clone(),
-            entry.session_id,
-        ) else {
+        if is_launch_failure_assessment_candidate(entry) {
+            if report.considered >= limits.max_entries || started.elapsed() >= limits.total_timeout
+            {
+                report.skipped += 1;
+                continue;
+            }
+            report.considered += 1;
+            report.launch_failures_blocked += 1;
+            match validate_not_created_launch_failure(entry) {
+                Ok(()) => {
+                    tracing::warn!(
+                        component = "app",
+                        operation = "startup.recovery",
+                        kind = entry.kind.as_str(),
+                        phase = entry.phase.as_str(),
+                        process_state = entry.process_state.as_str(),
+                        requirement = LAUNCH_FAILURE_VERIFICATION_REQUIRED,
+                        "launch-failure entry has a trusted not-created confirmation; repository remains blocked pending separate recovery verification evidence"
+                    );
+                }
+                Err(reason) => {
+                    report.failed += 1;
+                    tracing::error!(
+                        component = "app",
+                        operation = "startup.recovery",
+                        kind = entry.kind.as_str(),
+                        phase = entry.phase.as_str(),
+                        process_state = entry.process_state.as_str(),
+                        reason,
+                        "launch-failure entry evidence is insufficient; repository remains blocked"
+                    );
+                }
+            }
+            continue;
+        }
+        let Some(target) = local_job_inspection_target(entry) else {
             report.skipped += 1;
             continue;
         };
-        if pid == 0 || created_at.is_empty() {
-            report.skipped += 1;
-            continue;
-        }
         if report.considered >= limits.max_entries || started.elapsed() >= limits.total_timeout {
             report.skipped += 1;
             continue;
@@ -708,12 +1227,6 @@ pub async fn run_startup_local_inspection(
             continue;
         }
         report.considered += 1;
-        let target = LocalInspectionTarget {
-            job_name: entry.job_name.clone(),
-            pid,
-            created_at,
-            session_id,
-        };
         match inspector.inspect_owned_job(&target, timeout) {
             Ok(confirmation) => {
                 if confirmation.validate().is_err()
@@ -725,7 +1238,12 @@ pub async fn run_startup_local_inspection(
                 let persist =
                     journal.confirm_process_state(entry.operation_id.clone(), confirmation);
                 match tokio::time::timeout(STARTUP_PERSIST_TIMEOUT, persist).await {
-                    Ok(Ok(())) => report.confirmed += 1,
+                    Ok(Ok(())) => {
+                        report.confirmed += 1;
+                        if has_launch_failure_requirement(entry) {
+                            report.launch_failures_blocked += 1;
+                        }
+                    }
                     Ok(Err(error)) => {
                         return Err(RecoveryStartupError::PersistenceFailed(error.to_string()));
                     }
@@ -795,6 +1313,40 @@ mod tests {
         .expect("confirmation")
     }
 
+    fn not_created_confirmation(job_name: Option<&str>) -> ProcessConfirmation {
+        ProcessConfirmation::confirmed_for_tests(
+            ConfirmedProcessState::NotCreated,
+            job_name.map(str::to_owned),
+            None,
+            None,
+            None,
+            None,
+            ConfirmationMethod::NoProcessCreated,
+            Vec::new(),
+            100,
+        )
+        .expect("not-created confirmation")
+    }
+
+    fn launch_failure_entry(id: &str, repo: &str) -> RecoveryJournalEntry {
+        let mut value = entry(id, repo, Some(OperationOutcome::Failed));
+        value.kind = OperationRecoveryKind::Stage;
+        value.phase = RecoveryPhase::OutcomeRecorded;
+        value.process_pid = None;
+        value.process_created_at = None;
+        value.process_state = ProcessState::NotCreated;
+        value.process_confirmed_at = Some(100);
+        value.process_confirmation = Some(not_created_confirmation(None));
+        value.session_id = None;
+        value.resume_authorized_at = None;
+        value.recovery_state = DomainRecoveryState::Blocked;
+        value.recovery_requirements = vec![RecoveryRequirement::new(
+            LAUNCH_FAILURE_VERIFICATION_REQUIRED,
+            "Launch failed; recovery verification is required before resolution",
+        )];
+        value
+    }
+
     #[test]
     fn unresolved_entries_block_only_their_repository() {
         let service = RecoveryService::from_entries(vec![entry("1", "repo-a", None)]);
@@ -840,6 +1392,176 @@ mod tests {
             service.admission_state("repo-a"),
             RepositoryAdmissionState::BlockedByUnconfirmed { pending_operation_ids }
                 if pending_operation_ids == vec!["1".to_owned(), "2".to_owned()]
+        ));
+    }
+
+    #[tokio::test]
+    async fn uncertain_admission_reconciles_only_from_durable_journal_and_releases_next_write() {
+        let journal = StubJournal::default();
+        let port: Arc<dyn RecoveryJournalStore> = Arc::new(journal.clone());
+        let service = RecoveryService::with_journal(port, Vec::new());
+        let reservation = service.try_reserve("repo-a", "op-1").expect("reserve");
+        service
+            .confirm_prepare_accepted(&reservation)
+            .expect("prepare ack");
+        service.mark_repository_uncertain("repo-a", "op-1", "lost resolution ack");
+        assert!(matches!(
+            service.admission_state("repo-a"),
+            RepositoryAdmissionState::UncertainAdmission { .. }
+        ));
+        service
+            .refresh_from_journal()
+            .await
+            .expect("authoritative empty journal");
+        assert!(service.admission_state("repo-a").is_open());
+        assert!(service.try_reserve("repo-a", "op-2").is_ok());
+
+        let blocked_service = RecoveryService::with_journal(Arc::new(journal.clone()), Vec::new());
+        let reservation = blocked_service
+            .try_reserve("repo-a", "op-3")
+            .expect("reserve blocked candidate");
+        blocked_service
+            .confirm_prepare_accepted(&reservation)
+            .expect("ack");
+        blocked_service.mark_repository_uncertain("repo-a", "op-3", "timeout");
+        journal.state.lock().expect("lock").refresh_entries = vec![entry(
+            "pending",
+            "repo-a",
+            Some(OperationOutcome::Unconfirmed),
+        )];
+        blocked_service
+            .refresh_from_journal()
+            .await
+            .expect("load pending");
+        assert!(matches!(
+            blocked_service.admission_state("repo-a"),
+            RepositoryAdmissionState::BlockedByUnconfirmed { pending_operation_ids }
+                if pending_operation_ids == vec!["pending".to_owned()]
+        ));
+        assert!(matches!(
+            blocked_service.try_reserve("repo-a", "op-4"),
+            Err(AdmissionError::Blocked(
+                RepositoryAdmissionState::BlockedByUnconfirmed { .. }
+            ))
+        ));
+
+        journal.state.lock().expect("lock").refresh_entries.clear();
+        blocked_service
+            .refresh_from_journal()
+            .await
+            .expect("load resolved empty");
+        assert!(blocked_service.admission_state("repo-a").is_open());
+        assert!(blocked_service.try_reserve("repo-a", "op-5").is_ok());
+    }
+
+    #[tokio::test]
+    async fn blocked_projection_reconciles_only_from_authoritative_journal() {
+        let journal = StubJournal::default();
+        journal.state.lock().expect("lock").refresh_entries = vec![entry(
+            "pending",
+            "repo-a",
+            Some(OperationOutcome::Unconfirmed),
+        )];
+        let service = RecoveryService::with_journal(Arc::new(journal.clone()), Vec::new());
+        service
+            .refresh_from_journal()
+            .await
+            .expect("load pending projection");
+        assert!(matches!(
+            service.admission_state("repo-a"),
+            RepositoryAdmissionState::BlockedByUnconfirmed { pending_operation_ids }
+                if pending_operation_ids == vec!["pending".to_owned()]
+        ));
+
+        // A pending durable entry still keeps the projection blocked even if
+        // another refresh is requested while it remains unresolved.
+        service
+            .refresh_from_journal()
+            .await
+            .expect("refresh pending projection");
+        assert!(matches!(
+            service.admission_state("repo-a"),
+            RepositoryAdmissionState::BlockedByUnconfirmed { .. }
+        ));
+
+        // Only the authoritative journal proving no unresolved entries may
+        // clear a stale blocked projection for the next reservation.
+        journal.state.lock().expect("lock").refresh_entries.clear();
+        service
+            .refresh_from_journal()
+            .await
+            .expect("load empty journal");
+        assert!(service.admission_state("repo-a").is_open());
+        let reservation = service
+            .try_reserve("repo-a", "op-next")
+            .expect("reserve after authoritative refresh");
+        assert!(matches!(
+            service.admission_state("repo-a"),
+            RepositoryAdmissionState::Starting { .. }
+        ));
+        service
+            .abort_pre_journal(&reservation)
+            .expect("abort before journal");
+        assert!(service.admission_state("repo-a").is_open());
+    }
+
+    #[tokio::test]
+    async fn request_preparation_failure_can_abort_only_before_journal_prepare() {
+        let journal = StubJournal::default();
+        let service = RecoveryService::with_journal(Arc::new(journal), Vec::new());
+        let reservation = service.try_reserve("repo-a", "op-1").expect("reserve");
+        service
+            .mark_prepare_started(&reservation)
+            .expect("mark preparing");
+        assert!(matches!(
+            service.abort_pre_journal(&reservation),
+            Err(AdmissionError::StaleReservation)
+        ));
+        assert!(matches!(
+            service.admission_state("repo-a"),
+            RepositoryAdmissionState::Starting { .. }
+        ));
+        service
+            .abort_before_journal_prepare(&reservation)
+            .expect("prepare_request failure had no journal write");
+        assert!(service.admission_state("repo-a").is_open());
+        assert!(service.try_reserve("repo-a", "op-2").is_ok());
+    }
+
+    #[tokio::test]
+    async fn starting_reservation_survives_empty_refresh_but_blocks_on_durable_unresolved() {
+        let journal = StubJournal::default();
+        let port: Arc<dyn RecoveryJournalStore> = Arc::new(journal.clone());
+        let service = RecoveryService::with_journal(port, Vec::new());
+        let reservation = service.try_reserve("repo-a", "op-1").expect("reserve");
+        service.refresh_from_journal().await.expect("empty refresh");
+        assert!(matches!(
+            service.admission_state("repo-a"),
+            RepositoryAdmissionState::Starting { .. }
+        ));
+        assert!(matches!(
+            service.try_reserve("repo-a", "op-2"),
+            Err(AdmissionError::Blocked(
+                RepositoryAdmissionState::Starting { .. }
+            ))
+        ));
+        journal.state.lock().expect("lock").refresh_entries = vec![entry(
+            "pending",
+            "repo-a",
+            Some(OperationOutcome::Unconfirmed),
+        )];
+        service
+            .refresh_from_journal()
+            .await
+            .expect("pending refresh");
+        assert!(matches!(
+            service.admission_state("repo-a"),
+            RepositoryAdmissionState::BlockedByUnconfirmed { pending_operation_ids }
+                if pending_operation_ids == vec!["pending".to_owned()]
+        ));
+        assert!(matches!(
+            service.abort_pre_journal(&reservation),
+            Err(AdmissionError::StaleReservation)
         ));
     }
 
@@ -961,6 +1683,14 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
 
+        fn verify_and_resolve_manual_launch_failure_recovery_entry<'a>(
+            &'a self,
+            _operation_id: String,
+            _resolution: RecoveryResolution,
+        ) -> BoxFuture<'a, Result<(), RecoveryStoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
         fn acknowledge_entry<'a>(
             &'a self,
             _operation_id: String,
@@ -973,6 +1703,22 @@ mod tests {
         ) -> BoxFuture<'a, Result<Vec<RecoveryJournalEntry>, RecoveryStoreError>> {
             let state = Arc::clone(&self.state);
             Box::pin(async move { Ok(state.lock().expect("lock").refresh_entries.clone()) })
+        }
+
+        fn load_entry<'a>(
+            &'a self,
+            operation_id: String,
+        ) -> BoxFuture<'a, Result<Option<RecoveryJournalEntry>, RecoveryStoreError>> {
+            let state = Arc::clone(&self.state);
+            Box::pin(async move {
+                Ok(state
+                    .lock()
+                    .expect("lock")
+                    .refresh_entries
+                    .iter()
+                    .find(|entry| entry.operation_id == operation_id)
+                    .cloned())
+            })
         }
     }
 
@@ -1214,8 +1960,210 @@ mod tests {
         .expect("inspection");
         assert_eq!(report.considered, 1);
         assert_eq!(report.confirmed, 1);
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.launch_failures_blocked, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(journal.state.lock().expect("lock").confirmations.len(), 1);
         assert_eq!(journal.state.lock().expect("lock").confirmations[0].0, "1");
+    }
+
+    #[tokio::test]
+    async fn startup_inspection_assesses_confirmed_launch_failure_and_keeps_it_blocked() {
+        let journal = StubJournal::default();
+        let port: Arc<dyn RecoveryJournalStore> = Arc::new(journal.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inspector = FakeInspector {
+            calls: Arc::clone(&calls),
+            confirmation: confirmation(),
+        };
+        let launch_failure = launch_failure_entry("old", "repo-a");
+        let report = run_startup_local_inspection(
+            port,
+            &[launch_failure],
+            &inspector,
+            StartupInspectionLimits::default(),
+        )
+        .await
+        .expect("inspection");
+        assert_eq!(report.considered, 1);
+        assert_eq!(report.confirmed, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.launch_failures_blocked, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(journal.state.lock().expect("lock").confirmations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_inspection_fails_closed_for_insufficient_launch_failure_evidence() {
+        let journal = StubJournal::default();
+        let port: Arc<dyn RecoveryJournalStore> = Arc::new(journal.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inspector = FakeInspector {
+            calls: Arc::clone(&calls),
+            confirmation: confirmation(),
+        };
+        let mut missing_confirmation = launch_failure_entry("missing", "repo-a");
+        missing_confirmation.process_confirmation = None;
+        missing_confirmation.process_confirmed_at = None;
+        let mut mismatched_confirmation = launch_failure_entry("mismatch", "repo-b");
+        mismatched_confirmation.process_confirmation =
+            Some(not_created_confirmation(Some("EasyGitJob-foreign")));
+        let report = run_startup_local_inspection(
+            port,
+            &[missing_confirmation, mismatched_confirmation],
+            &inspector,
+            StartupInspectionLimits::default(),
+        )
+        .await
+        .expect("inspection");
+        assert_eq!(report.considered, 2);
+        assert_eq!(report.confirmed, 0);
+        assert_eq!(report.failed, 2);
+        assert_eq!(report.launch_failures_blocked, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(journal.state.lock().expect("lock").confirmations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_inspection_skips_ineligible_entries_without_hiding_them() {
+        let journal = StubJournal::default();
+        let port: Arc<dyn RecoveryJournalStore> = Arc::new(journal.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inspector = FakeInspector {
+            calls: Arc::clone(&calls),
+            confirmation: confirmation(),
+        };
+        let mut unknown_launch_failure = launch_failure_entry("unknown", "repo-a");
+        unknown_launch_failure.process_state = ProcessState::Unknown;
+        unknown_launch_failure.process_confirmation = None;
+        unknown_launch_failure.process_confirmed_at = None;
+        unknown_launch_failure.recovery_requirements = vec![RecoveryRequirement::new(
+            "launch_process_state_unconfirmed",
+            "Launch failed without trusted process state",
+        )];
+        let mut already_confirmed =
+            entry("confirmed", "repo-b", Some(OperationOutcome::Unconfirmed));
+        already_confirmed.phase = RecoveryPhase::OutcomeRecorded;
+        already_confirmed.process_state = ProcessState::TerminatedConfirmed;
+        already_confirmed.process_confirmed_at = Some(100);
+        already_confirmed.process_confirmation = Some(confirmation());
+        let report = run_startup_local_inspection(
+            port,
+            &[unknown_launch_failure, already_confirmed],
+            &inspector,
+            StartupInspectionLimits::default(),
+        )
+        .await
+        .expect("inspection");
+        assert_eq!(report.considered, 0);
+        assert_eq!(report.confirmed, 0);
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.launch_failures_blocked, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_reservation_is_exclusive_and_blocks_normal_writes() {
+        let journal = StubJournal::default();
+        let port: Arc<dyn RecoveryJournalStore> = Arc::new(journal);
+        let service = RecoveryService::with_journal(
+            port,
+            vec![
+                launch_failure_entry("old-a", "repo-a"),
+                launch_failure_entry("old-b", "repo-b"),
+            ],
+        );
+        let reservation_a = service
+            .try_reserve_manual_recovery("repo-a", "old-a")
+            .expect("manual reserve a");
+        assert!(matches!(
+            service.try_reserve("repo-a", "new-write"),
+            Err(AdmissionError::ManualRecoveryInProgress)
+        ));
+        assert!(matches!(
+            service.try_reserve_manual_recovery("repo-a", "old-a"),
+            Err(AdmissionError::ManualRecoveryInProgress)
+        ));
+        let reservation_b = service
+            .try_reserve_manual_recovery("repo-b", "old-b")
+            .expect("different repository remains independent");
+        assert_ne!(reservation_a.request_id(), reservation_b.request_id());
+        assert!(service
+            .validate_manual_recovery_reservation(&reservation_a)
+            .is_ok());
+        service
+            .abort_manual_recovery_before_db(&reservation_a)
+            .expect("abort before db");
+        assert!(matches!(
+            service.abort_manual_recovery_before_db(&reservation_a),
+            Err(AdmissionError::ManualRecoveryStale)
+        ));
+        assert!(matches!(
+            service.try_reserve("repo-a", "new-write"),
+            Err(AdmissionError::Blocked(
+                RepositoryAdmissionState::BlockedByUnconfirmed { .. }
+            ))
+        ));
+        let reacquired = service
+            .try_reserve_manual_recovery("repo-a", "old-a")
+            .expect("reacquire after pre-db abort");
+        service
+            .mark_manual_recovery_db_started(&reacquired)
+            .expect("mark db started");
+        assert!(matches!(
+            service.abort_manual_recovery_before_db(&reacquired),
+            Err(AdmissionError::ManualRecoveryStale)
+        ));
+        service.release_manual_recovery_reservation(&reacquired);
+        service.release_manual_recovery_reservation(&reservation_b);
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_uncertain_and_closing_fail_closed() {
+        let journal = StubJournal::default();
+        let port: Arc<dyn RecoveryJournalStore> = Arc::new(journal);
+        let service =
+            RecoveryService::with_journal(port, vec![launch_failure_entry("old", "repo-a")]);
+        let reservation = service
+            .try_reserve_manual_recovery("repo-a", "old")
+            .expect("reserve");
+        service
+            .mark_manual_recovery_db_started(&reservation)
+            .expect("started");
+        service.mark_manual_recovery_uncertain(&reservation, "lost ack");
+        assert!(matches!(
+            service.admission_state("repo-a"),
+            RepositoryAdmissionState::UncertainAdmission { .. }
+        ));
+        assert!(matches!(
+            service.try_reserve_manual_recovery("repo-a", "old"),
+            Err(AdmissionError::Blocked(
+                RepositoryAdmissionState::UncertainAdmission { .. }
+            ))
+        ));
+
+        let closing_service = RecoveryService::with_journal(
+            Arc::new(StubJournal::default()),
+            vec![launch_failure_entry("old", "repo-b")],
+        );
+        let reservation = closing_service
+            .try_reserve_manual_recovery("repo-b", "old")
+            .expect("reserve before closing");
+        closing_service.begin_closing();
+        assert!(matches!(
+            closing_service.validate_manual_recovery_reservation(&reservation),
+            Err(AdmissionError::ManualRecoveryStale)
+        ));
+        assert!(matches!(
+            closing_service.try_reserve_manual_recovery("repo-b", "old"),
+            Err(AdmissionError::Closing)
+        ));
+        assert_eq!(
+            closing_service.admission_state("repo-b"),
+            RepositoryAdmissionState::Closing
+        );
     }
 }

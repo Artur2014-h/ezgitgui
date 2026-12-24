@@ -10,6 +10,7 @@ use crate::domain::recovery::{
     CleanupDiagnostic, ConfirmedProcessState, NewRecoveryEntry, OperationOutcome,
     OperationRecoveryKind, ProcessConfirmation, ProcessState, RecoveryBaseline,
     RecoveryClassification, RecoveryPayload, RecoveryRequirement, RecoveryResolution,
+    LAUNCH_FAILURE_VERIFICATION_REQUIRED,
 };
 
 pub(crate) const DURABLE_LAUNCH_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -43,6 +44,20 @@ pub(crate) struct ProcessControlError {
     pub cleanup: ProcessCleanupReport,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessWaitError {
+    pub message: String,
+    pub cancelled: bool,
+    pub timed_out: bool,
+    pub cleanup: ProcessCleanupReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessWaitOutcome {
+    pub exit_code: u32,
+    pub cleanup: ProcessCleanupReport,
+}
+
 pub(crate) trait SuspendedProcessControl: Send {
     fn job_name(&self) -> &str;
     fn pid(&self) -> u32;
@@ -55,6 +70,20 @@ pub(crate) trait SuspendedProcessControl: Send {
         &mut self,
         timeout: Duration,
     ) -> Result<ProcessConfirmation, ProcessControlError>;
+
+    fn wait_for_completion(
+        &mut self,
+        timeout: Duration,
+        cancellation: Option<&crate::application::cancellation::CancellationToken>,
+    ) -> Result<ProcessWaitOutcome, ProcessWaitError> {
+        let _ = (timeout, cancellation);
+        Err(ProcessWaitError {
+            message: "process wait is not implemented by this control".to_owned(),
+            cancelled: false,
+            timed_out: false,
+            cleanup: self.terminate_and_confirm(DURABLE_LAUNCH_CLEANUP_TIMEOUT),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,7 +341,7 @@ impl DurableLauncher {
             (
                 OperationOutcome::Failed,
                 RecoveryRequirement::new(
-                    "launch_failure_verification_required",
+                    LAUNCH_FAILURE_VERIFICATION_REQUIRED,
                     "Launch failed; recovery verification is required before resolution",
                 ),
             )
@@ -435,6 +464,47 @@ impl DurableJob {
     ) -> Result<ProcessConfirmation, ProcessControlError> {
         self.process
             .confirm_and_terminate(DURABLE_LAUNCH_CLEANUP_TIMEOUT)
+    }
+
+    pub(crate) fn wait_for_completion(
+        &mut self,
+        timeout: Duration,
+        cancellation: Option<&crate::application::cancellation::CancellationToken>,
+    ) -> Result<ProcessWaitOutcome, ProcessWaitError> {
+        self.process.wait_for_completion(timeout, cancellation)
+    }
+
+    /// Records a fail-closed unresolved state when no trusted process
+    /// confirmation is available. Never resolves the recovery entry.
+    pub(crate) async fn block_without_confirmation(
+        self,
+        outcome: OperationOutcome,
+        requirements: Vec<RecoveryRequirement>,
+    ) -> Result<(), DurableLaunchError> {
+        if !outcome.is_terminal() || outcome == OperationOutcome::Succeeded {
+            return Err(DurableLaunchError {
+                stage: DurableLaunchStage::RecordOutcome,
+                primary: "blocked completion requires a non-success terminal outcome".to_owned(),
+                cleanup_errors: Vec::new(),
+            });
+        }
+        self.journal
+            .record_terminal_outcome(self.operation_id.clone(), outcome)
+            .await
+            .map_err(|error| DurableLaunchError {
+                stage: DurableLaunchStage::RecordOutcome,
+                primary: error.to_string(),
+                cleanup_errors: Vec::new(),
+            })?;
+        self.journal
+            .block_recovery_entry(self.operation_id.clone(), requirements)
+            .await
+            .map_err(|error| DurableLaunchError {
+                stage: DurableLaunchStage::BlockRecovery,
+                primary: error.to_string(),
+                cleanup_errors: Vec::new(),
+            })?;
+        Ok(())
     }
 
     pub(crate) async fn complete(
@@ -732,6 +802,19 @@ mod tests {
                 Ok(())
             })
         }
+        fn verify_and_resolve_manual_launch_failure_recovery_entry<'a>(
+            &'a self,
+            operation_id: String,
+            _resolution: RecoveryResolution,
+        ) -> BoxFuture<'a, Result<(), RecoveryStoreError>> {
+            let state = Arc::clone(&self.state);
+            Box::pin(async move {
+                let mut state = state.lock().expect("lock");
+                state.calls.push("verify_resolve_manual".to_owned());
+                state.resolved.push(operation_id);
+                Ok(())
+            })
+        }
         fn acknowledge_entry<'a>(
             &'a self,
             _operation_id: String,
@@ -742,6 +825,12 @@ mod tests {
             &'a self,
         ) -> BoxFuture<'a, Result<Vec<RecoveryJournalEntry>, RecoveryStoreError>> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+        fn load_entry<'a>(
+            &'a self,
+            _operation_id: String,
+        ) -> BoxFuture<'a, Result<Option<RecoveryJournalEntry>, RecoveryStoreError>> {
+            Box::pin(async { Ok(None) })
         }
     }
 

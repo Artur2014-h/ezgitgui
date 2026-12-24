@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::application::app_info::AppInfo;
 use crate::application::diagnostics::DiagnosticService;
+use crate::application::manual_recovery::ManualRecoveryService;
 use crate::application::operations::OperationRegistry;
 use crate::application::recovery::RecoveryService;
 use crate::application::settings::SettingsService;
@@ -14,6 +15,7 @@ pub struct AppState {
     pub diagnostics: DiagnosticService,
     pub operations: Arc<OperationRegistry>,
     pub recovery: Arc<RecoveryService>,
+    pub manual_recovery: Arc<ManualRecoveryService>,
 }
 
 impl AppState {
@@ -23,6 +25,7 @@ impl AppState {
         diagnostics: DiagnosticService,
         operations: Arc<OperationRegistry>,
         recovery: Arc<RecoveryService>,
+        manual_recovery: Arc<ManualRecoveryService>,
     ) -> Self {
         Self {
             info,
@@ -30,6 +33,7 @@ impl AppState {
             diagnostics,
             operations,
             recovery,
+            manual_recovery,
         }
     }
 }

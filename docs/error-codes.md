@@ -111,3 +111,44 @@ Raw `rusqlite::Error`, I/O errors, filesystem paths, SQL text and stack traces m
 - Status/diff parse failures and invalid status/diff results → `Internal` / `GIT_OUTPUT_INVALID`; output/file/diff limits → `Validation` / `GIT_DIFF_TOO_LARGE` or `GIT_FILE_TOO_LARGE`; partial output is never success.
 - Unknown/expired operationId → `NotFound` / `OPERATION_NOT_FOUND`; cancel terminal operation → `Conflict` / `OPERATION_ALREADY_FINISHED`; invalid operationId/request → `Validation` / `VALIDATION_ERROR`; result storage budget failure/internal failure → `Internal` / `INTERNAL_ERROR`.
 - Cleanup failures (`CleanupFailure`) are retained in typed diagnostics/registry reports and never serialized into the public `AppError` message or `details`.
+
+## Stage 5.2 — Local Git Write Operations
+
+Stable write-operation codes (all use the unified `AppError` envelope; no raw stderr, argv, file content, commit message or absolute paths are returned):
+
+| Code | Category | Meaning |
+|---|---|---|
+| `WRITE_REQUEST_INVALID` | Validation | Invalid write request, path count/size, duplicate path, or Commit with path arguments |
+| `WRITE_SNAPSHOT_STALE` | Conflict | Repository snapshot changed between preflight and execution |
+| `WRITE_SNAPSHOT_UNAVAILABLE` | Unavailable | Snapshot or identity could not be read safely |
+| `REPOSITORY_WRITE_IN_PROGRESS` | Conflict | Another write operation holds the repository/common-dir admission |
+| `REPOSITORY_RECOVERY_BLOCKED` | Conflict | Repository has unresolved recovery state |
+| `REPOSITORY_ADMISSION_UNCERTAIN` | Conflict | Lost ACK/timeout left admission uncertain; no automatic retry |
+| `REPOSITORY_LOCKED` | Conflict | Known Git lock artifact exists and is not removed automatically |
+| `WRITE_OUTCOME_UNCONFIRMED` | Conflict | Process/evidence postconditions were ambiguous; recovery verification required |
+| `UNMERGED_PATH_UNSUPPORTED` | Validation | Unmerged path/entry selected |
+| `UNSUPPORTED_PATH_KIND` | Validation | Symlink/reparse/junction/submodule/type-change/non-regular path |
+| `UNBORN_HEAD_UNSTAGE_UNSUPPORTED` | Validation | Unstage requested before the first commit |
+| `NOTHING_TO_STAGE` | Validation | No selected path has unstaged changes |
+| `NOTHING_TO_UNSTAGE` | Validation | No selected path has staged changes |
+| `NOTHING_TO_COMMIT` | Validation | No staged changes |
+| `COMMIT_MESSAGE_INVALID` | Validation | Empty/blank, >64 KiB, or NUL-containing commit message |
+| `WRITE_OPERATION_FAILED` | Internal | Process/verification established a failed operation without a more specific public cause |
+
+`UNCONFIRMED` is represented by a failed operation with `WRITE_OUTCOME_UNCONFIRMED` and a `writeResult.outcome = "unconfirmed"`; it is never reported as success. Discard is not implemented and has no command/error surface.
+
+## Stage 5.2.7 — Manual Recovery Resolution
+
+Manual recovery reason/error codes are safe localized strings; commands never return filesystem paths, stderr, hashes, ProcessConfirmation JSON or evidence:
+
+| Code | Category / Usage | Meaning |
+|---|---|---|
+| `RECOVERY_ENTRY_NOT_FOUND` | stillBlocked reason | Target recovery entry is no longer pending/resolved or unknown |
+| `RECOVERY_ENTRY_INELIGIBLE` | stillBlocked reason | Entry phase/outcome/kind/requirements do not match the supported manual scope |
+| `RECOVERY_IDENTITY_MISMATCH` | stillBlocked reason | Selected canonical common-dir key differs from journal identity |
+| `RECOVERY_WORKTREE_MISMATCH` | stillBlocked reason | Selected worktree key differs from journal payload |
+| `RECOVERY_BASELINE_MISMATCH` | stillBlocked reason | Current snapshot/HEAD/index/worktree differs from baseline or snapshots were unstable |
+| `RECOVERY_EVIDENCE_INSUFFICIENT` | stillBlocked reason | Missing/invalid confirmation, incomplete baseline/paths or other insufficient evidence |
+| `RECOVERY_LOCK_ARTIFACTS_PRESENT` | stillBlocked reason | Git lock artifacts are present; app never removes them |
+| `RECOVERY_INSPECTION_IN_PROGRESS` | Conflict / stillBlocked reason | Another manual or normal repository reservation is active |
+| `RECOVERY_RESOLUTION_UNCERTAIN` | uncertain reason / `Unavailable` | DB timeout/lost ACK or refresh failure; fail-closed, no automatic retry or success claim |

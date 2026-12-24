@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -12,6 +12,9 @@ use crate::application::changes::{
 use crate::application::git_ports::{
     ChangesError, ChangesErrorKind, CleanupFailure, CleanupFailureKind,
 };
+use crate::application::local_write::{
+    LocalWriteError, LocalWriteService, PreflightResult, WriteOperationResult,
+};
 use crate::domain::changes::{ChangedFile, DiffScope, FileDiff, RepoPath};
 use crate::errors::AppError;
 
@@ -19,7 +22,7 @@ pub const MAX_PARALLEL_OPERATIONS: usize = 4;
 pub const COMPLETED_OPERATION_TTL: Duration = Duration::from_secs(5 * 60);
 pub const MAX_COMPLETED_OPERATIONS: usize = 16;
 pub const OPERATION_RESULT_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
-pub const OPERATION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+pub const OPERATION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
@@ -74,6 +77,7 @@ impl OperationState {
 pub enum OperationResult {
     Status(Vec<ChangedFile>),
     FileDiff(FileDiff),
+    Write(WriteOperationResult),
 }
 
 impl OperationResult {
@@ -110,6 +114,9 @@ impl OperationResult {
                     }
                 }
                 size
+            }
+            Self::Write(result) => {
+                std::mem::size_of::<Self>().saturating_add(result.estimated_size())
             }
         }
     }
@@ -335,6 +342,13 @@ enum OperationRequest {
         old_path: Option<RepoPath>,
         scope: DiffScope,
     },
+    Write {
+        kind: crate::domain::local_write::LocalWriteKind,
+        repository_path: PathBuf,
+        paths: Vec<String>,
+        expected_snapshot_hash: String,
+        message: Option<String>,
+    },
 }
 
 /// Application-level single registry for asynchronous Git operations.
@@ -343,6 +357,7 @@ enum OperationRequest {
 pub struct OperationRegistry {
     config: RegistryConfig,
     changes: ChangesService,
+    writes: Option<Arc<LocalWriteService>>,
     events: Arc<dyn OperationEventSink>,
     state: Mutex<RegistryState>,
     next_id: AtomicU64,
@@ -353,6 +368,21 @@ impl OperationRegistry {
     pub fn new(changes: ChangesService, events: Arc<dyn OperationEventSink>) -> Self {
         Self::with_config(
             changes,
+            None,
+            events,
+            RegistryConfig::default(),
+            Arc::new(Instant::now),
+        )
+    }
+
+    pub(crate) fn new_with_writes(
+        changes: ChangesService,
+        writes: Arc<LocalWriteService>,
+        events: Arc<dyn OperationEventSink>,
+    ) -> Self {
+        Self::with_config(
+            changes,
+            Some(writes),
             events,
             RegistryConfig::default(),
             Arc::new(Instant::now),
@@ -361,6 +391,7 @@ impl OperationRegistry {
 
     fn with_config(
         changes: ChangesService,
+        writes: Option<Arc<LocalWriteService>>,
         events: Arc<dyn OperationEventSink>,
         config: RegistryConfig,
         clock: Clock,
@@ -368,6 +399,7 @@ impl OperationRegistry {
         Self {
             config,
             changes,
+            writes,
             events,
             state: Mutex::new(RegistryState::new()),
             next_id: AtomicU64::new(1),
@@ -398,6 +430,114 @@ impl OperationRegistry {
             old_path,
             scope,
         })
+    }
+
+    pub fn start_stage(
+        self: &Arc<Self>,
+        repository_path: PathBuf,
+        paths: Vec<String>,
+        expected_snapshot_hash: String,
+    ) -> Result<StartedOperation, ChangesError> {
+        validate_repository_path(&repository_path)?;
+        self.start_write(
+            crate::domain::local_write::LocalWriteKind::Stage,
+            repository_path,
+            paths,
+            expected_snapshot_hash,
+            None,
+        )
+    }
+
+    pub fn start_unstage(
+        self: &Arc<Self>,
+        repository_path: PathBuf,
+        paths: Vec<String>,
+        expected_snapshot_hash: String,
+    ) -> Result<StartedOperation, ChangesError> {
+        validate_repository_path(&repository_path)?;
+        self.start_write(
+            crate::domain::local_write::LocalWriteKind::Unstage,
+            repository_path,
+            paths,
+            expected_snapshot_hash,
+            None,
+        )
+    }
+
+    pub fn start_commit(
+        self: &Arc<Self>,
+        repository_path: PathBuf,
+        expected_snapshot_hash: String,
+        message: String,
+    ) -> Result<StartedOperation, ChangesError> {
+        validate_repository_path(&repository_path)?;
+        self.start_write(
+            crate::domain::local_write::LocalWriteKind::Commit,
+            repository_path,
+            Vec::new(),
+            expected_snapshot_hash,
+            Some(message),
+        )
+    }
+
+    fn start_write(
+        self: &Arc<Self>,
+        kind: crate::domain::local_write::LocalWriteKind,
+        repository_path: PathBuf,
+        paths: Vec<String>,
+        expected_snapshot_hash: String,
+        message: Option<String>,
+    ) -> Result<StartedOperation, ChangesError> {
+        if self.writes.is_none() {
+            return Err(ChangesError::internal(
+                "write operations are not configured",
+            ));
+        }
+        self.start_operation(OperationRequest::Write {
+            kind,
+            repository_path,
+            paths,
+            expected_snapshot_hash,
+            message,
+        })
+    }
+
+    pub async fn preflight_write(
+        &self,
+        kind: crate::domain::local_write::LocalWriteKind,
+        repository_path: &Path,
+        paths: &[String],
+        message: Option<&str>,
+    ) -> Result<PreflightResult, ChangesError> {
+        let writes = self
+            .writes
+            .as_ref()
+            .ok_or_else(|| ChangesError::internal("write operations are not configured"))?;
+        writes
+            .preflight(kind, repository_path, paths, message)
+            .await
+            .map_err(ChangesError::write)
+    }
+
+    pub fn write_admission_state(
+        &self,
+        repository_path: &Path,
+    ) -> Result<
+        (
+            crate::application::local_write::RepositoryKeys,
+            crate::domain::recovery::RepositoryAdmissionState,
+        ),
+        ChangesError,
+    > {
+        let writes = self
+            .writes
+            .as_ref()
+            .ok_or_else(|| ChangesError::internal("write operations are not configured"))?;
+        let repository = writes
+            .resolve_repository(repository_path)
+            .map_err(ChangesError::write)?;
+        let admission = writes.repository_admission_state(&repository.keys.repository_key);
+        Ok((repository.keys, admission))
     }
 
     fn start_operation(
@@ -443,6 +583,7 @@ impl OperationRegistry {
 
         let registry = Arc::clone(self);
         let changes = self.changes.clone();
+        let writes = self.writes.clone();
         let supervisor = runtime.spawn(async move {
             let inner_token = token;
             let inner = tokio::spawn(async move {
@@ -466,6 +607,30 @@ impl OperationRegistry {
                         )
                         .await
                         .map(OperationResult::FileDiff),
+                    OperationRequest::Write {
+                        kind,
+                        repository_path,
+                        paths,
+                        expected_snapshot_hash,
+                        message,
+                    } => {
+                        let writes = writes.ok_or_else(|| {
+                            ChangesError::internal("write operations are not configured")
+                        })?;
+                        writes
+                            .execute(
+                                &id.to_decimal_string(),
+                                kind,
+                                &repository_path,
+                                &paths,
+                                &expected_snapshot_hash,
+                                message.as_deref(),
+                                inner_token,
+                            )
+                            .await
+                            .map(OperationResult::Write)
+                            .map_err(ChangesError::write)
+                    }
                 }
             });
             let outcome = match inner.await {
@@ -552,53 +717,81 @@ impl OperationRegistry {
         let mut state = self.lock_state();
         cleanup_completed_locked(&mut state, &self.config, &self.clock);
 
-        let (mut new_state, mut result, mut error) = {
-            let Some(entry) = state.entries.get_mut(&id) else {
-                tracing::warn!(
-                    component = "application",
-                    operation = "git.operation",
-                    operation_id = %id,
-                    "completed operation was missing from registry"
-                );
-                return;
-            };
-            if entry.state.is_terminal() {
-                tracing::warn!(
-                    component = "application",
-                    operation = "git.operation",
-                    operation_id = %id,
-                    state = ?entry.state,
-                    "ignored duplicate terminal operation completion"
-                );
-                return;
-            }
-            match (entry.state, outcome) {
-                (OperationState::Cancelling, outcome) => {
-                    let cleanup = match outcome {
-                        Err(error) if !error.cleanup_failures().is_empty() => {
-                            Some(error.cleanup_failures().to_vec())
+        let (mut new_state, mut result, mut error) =
+            {
+                let Some(entry) = state.entries.get_mut(&id) else {
+                    tracing::warn!(
+                        component = "application",
+                        operation = "git.operation",
+                        operation_id = %id,
+                        "completed operation was missing from registry"
+                    );
+                    return;
+                };
+                if entry.state.is_terminal() {
+                    tracing::warn!(
+                        component = "application",
+                        operation = "git.operation",
+                        operation_id = %id,
+                        state = ?entry.state,
+                        "ignored duplicate terminal operation completion"
+                    );
+                    return;
+                }
+                match (entry.state, outcome) {
+                    (_, Ok(OperationResult::Write(write))) => {
+                        use crate::domain::local_write::LocalWriteOutcome;
+                        let terminal_state = match write.outcome {
+                            LocalWriteOutcome::Succeeded
+                            | LocalWriteOutcome::PartiallySucceeded => OperationState::Succeeded,
+                            LocalWriteOutcome::Failed | LocalWriteOutcome::Unconfirmed => {
+                                OperationState::Failed
+                            }
+                            LocalWriteOutcome::Cancelled => OperationState::Cancelled,
+                        };
+                        let terminal_error = match write.outcome {
+                            LocalWriteOutcome::Succeeded
+                            | LocalWriteOutcome::PartiallySucceeded => None,
+                            LocalWriteOutcome::Failed => {
+                                Some(ChangesError::write(LocalWriteError::operation_failed()))
+                            }
+                            LocalWriteOutcome::Cancelled => Some(ChangesError::cancelled()),
+                            LocalWriteOutcome::Unconfirmed => {
+                                Some(ChangesError::write(LocalWriteError::outcome_unconfirmed()))
+                            }
+                        };
+                        (
+                            terminal_state,
+                            Some(OperationResult::Write(write)),
+                            terminal_error,
+                        )
+                    }
+                    (OperationState::Cancelling, outcome) => {
+                        let cleanup = match outcome {
+                            Err(error) if !error.cleanup_failures().is_empty() => {
+                                Some(error.cleanup_failures().to_vec())
+                            }
+                            _ => None,
+                        };
+                        let mut cancelled = ChangesError::cancelled();
+                        if let Some(cleanup) = cleanup {
+                            cancelled = cancelled.with_cleanup(cleanup);
                         }
-                        _ => None,
-                    };
-                    let mut cancelled = ChangesError::cancelled();
-                    if let Some(cleanup) = cleanup {
-                        cancelled = cancelled.with_cleanup(cleanup);
+                        (OperationState::Cancelled, None, Some(cancelled))
                     }
-                    (OperationState::Cancelled, None, Some(cancelled))
-                }
-                (OperationState::Running, Ok(result)) => {
-                    (OperationState::Succeeded, Some(result), None)
-                }
-                (OperationState::Running, Err(error)) => {
-                    if error.is_cancelled() {
-                        (OperationState::Cancelled, None, Some(error))
-                    } else {
-                        (OperationState::Failed, None, Some(error))
+                    (OperationState::Running, Ok(result)) => {
+                        (OperationState::Succeeded, Some(result), None)
                     }
+                    (OperationState::Running, Err(error)) => {
+                        if error.is_cancelled() {
+                            (OperationState::Cancelled, None, Some(error))
+                        } else {
+                            (OperationState::Failed, None, Some(error))
+                        }
+                    }
+                    _ => return,
                 }
-                _ => return,
-            }
-        };
+            };
 
         let mut payload_bytes = result
             .as_ref()
@@ -1075,6 +1268,7 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let registry = Arc::new(OperationRegistry::with_config(
             service,
+            None,
             sink.clone(),
             registry_config,
             clock,
@@ -1649,6 +1843,7 @@ mod tests {
         let sink = Arc::new(RecordingSink::failing());
         let registry = Arc::new(OperationRegistry::with_config(
             service,
+            None,
             sink.clone(),
             config(),
             ManualClock::new().clock(),

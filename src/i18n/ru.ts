@@ -7,7 +7,71 @@ export const ru: Record<I18nKey, string> = {
   'nav.label': 'Основная навигация',
   'nav.appInfo': 'О приложении',
   'nav.changes': 'Изменения',
+  'nav.operations': 'Git-операции',
   'nav.settings': 'Настройки',
+
+  'repository.label': 'Путь к репозиторию',
+  'repository.placeholder': 'C:\\путь\\к\\репозиторию',
+  'repository.open': 'Открыть',
+  'repository.active': 'Активный репозиторий: {path}',
+  'repository.none': 'Репозиторий: не выбран',
+
+  'operations.title': 'Git-операции',
+  'operations.description':
+    'Индексация, удаление из индекса и коммит выбранных изменений через типизированный backend.',
+  'operations.loadingStatus': 'Загрузка изменений репозитория…',
+  'operations.errorTitle': 'Не удалось загрузить Git-операции',
+  'operations.noRepositoryTitle': 'Репозиторий не выбран',
+  'operations.noRepositoryDescription':
+    'Введите путь к репозиторию в верхней панели и нажмите «Открыть».',
+  'operations.emptyTitle': 'Нет изменений для операций',
+  'operations.emptyDescription':
+    'В этом репозитории нет проиндексированных, неиндексированных или неотслеживаемых изменений.',
+  'operations.selectAll': 'Выбрать все',
+  'operations.admission.open': 'Запись в этот репозиторий доступна.',
+  'operations.admission.blocked':
+    'Запись в этом репозитории временно заблокирована. Требуется проверка состояния восстановления (Recovery).',
+  'operations.admission.uncertain':
+    'Результат предыдущей записи не подтверждён. Запись остаётся заблокированной до проверки восстановления (Recovery).',
+  'operations.admission.recovering':
+    'В этом репозитории уже выполняется операция записи Git. Дождитесь её завершения.',
+  'operations.admission.starting':
+    'В этом репозитории запускается операция записи Git. Дождитесь её завершения.',
+  'operations.admission.closing':
+    'Запись недоступна, пока приложение завершает работу.',
+  'operations.recovery.issueKind.stage': 'Индексация',
+  'operations.recovery.issueKind.unstage': 'Удаление из индекса',
+  'operations.recovery.issueKind.discard': 'Discard',
+  'operations.recovery.issueKind.commit': 'Коммит',
+  'operations.recovery.issueKind.fetch': 'Fetch',
+  'operations.recovery.issueKind.push': 'Push',
+  'operations.recovery.issueKind.pull': 'Pull',
+  'operations.recovery.action.resolveFor':
+    'Проверить и разрешить восстановление: {kind}',
+  'operations.recovery.action.inspecting': 'Проверка репозитория…',
+  'operations.recovery.status.resolved': 'Запись восстановления разрешена.',
+  'operations.recovery.status.stillBlocked':
+    'Проверка не разрешила запись. Репозиторий остаётся заблокированным.',
+  'operations.recovery.status.uncertain':
+    'Не удалось подтвердить результат разрешения восстановления. Обновите состояние репозитория перед повторной попыткой.',
+  'operations.recovery.reason.RECOVERY_ENTRY_NOT_FOUND':
+    'Запись восстановления больше не ожидает разрешения.',
+  'operations.recovery.reason.RECOVERY_ENTRY_INELIGIBLE':
+    'Эта запись восстановления не подходит для ручного разрешения.',
+  'operations.recovery.reason.RECOVERY_IDENTITY_MISMATCH':
+    'Выбранный репозиторий не соответствует идентификатору записи восстановления.',
+  'operations.recovery.reason.RECOVERY_WORKTREE_MISMATCH':
+    'Выбранный worktree не соответствует идентификатору записи восстановления.',
+  'operations.recovery.reason.RECOVERY_BASELINE_MISMATCH':
+    'Текущее состояние репозитория больше не совпадает с сохранённым baseline восстановления.',
+  'operations.recovery.reason.RECOVERY_EVIDENCE_INSUFFICIENT':
+    'Доступных доказательств восстановления недостаточно для безопасного ручного разрешения.',
+  'operations.recovery.reason.RECOVERY_LOCK_ARTIFACTS_PRESENT':
+    'Обнаружены lock-файлы репозитория. Удалите их вне приложения и повторите проверку.',
+  'operations.recovery.reason.RECOVERY_INSPECTION_IN_PROGRESS':
+    'Для этого репозитория уже выполняется проверка восстановления.',
+  'operations.recovery.reason.RECOVERY_RESOLUTION_UNCERTAIN':
+    'Не удалось подтвердить результат разрешения восстановления. Репозиторий остаётся заблокированным до сверки состояния.',
 
   'shell.collapse': 'Свернуть боковую панель',
   'shell.expand': 'Развернуть боковую панель',
@@ -97,7 +161,7 @@ export const ru: Record<I18nKey, string> = {
   'changes.fileStatus': '{scope}: {status}',
   'changes.noRepositoryTitle': 'Репозиторий не выбран',
   'changes.noRepositoryDescription':
-    'Укажите путь к репозиторию и нажмите «Открыть», чтобы просмотреть изменения.',
+    'Введите путь к репозиторию в верхней панели и нажмите «Открыть» для просмотра изменений.',
   'changes.emptyTitle': 'Изменений нет',
   'changes.emptyDescription':
     'В репозитории нет индексированных, неиндексированных или неотслеживаемых изменений.',
@@ -133,6 +197,64 @@ export const ru: Record<I18nKey, string> = {
   'changes.diff.hunkLabel': 'Фрагмент {index}',
   'changes.errorTitle': 'Не удалось загрузить изменения',
   'changes.diffErrorTitle': 'Не удалось загрузить diff',
+  'changes.selectForAction':
+    'Выбрать {path} для операции записи Git',
+  'changes.write.title': 'Локальные операции записи Git',
+  'changes.write.selectedCount': 'Выбрано: {count}',
+  'changes.write.stageSelected': 'Индексировать выбранные',
+  'changes.write.unstageSelected': 'Убрать из индекса выбранные',
+  'changes.write.commitMessage': 'Сообщение коммита',
+  'changes.write.commitPlaceholder': 'Опишите проиндексированные изменения',
+  'changes.write.messageBytes': '{count} / 65536 байт',
+  'changes.write.commitConfirm':
+    'Подтверждаю: будет создан коммит только из уже проиндексированных изменений.',
+  'changes.write.commitStaged': 'Создать коммит ({count})',
+  'changes.write.operationState': 'Состояние операции: {state}',
+  'changes.write.result':
+    'Результат: {outcome}. Изменено путей: {changed}. Без изменений: {unchanged}.',
+  'changes.write.recoveryRequired':
+    'Требуется проверка recovery. Не повторяйте операцию автоматически.',
+  'changes.write.selectionHint':
+    'Проиндексированных файлов в списке изменений: {staged}',
+  'changes.write.noSelection': 'Файлы для операций записи не выбраны.',
+  'changes.write.removeSelection': 'Убрать {path} из выбора',
+  'changes.writeErrors.default': 'Не удалось выполнить операцию записи.',
+  'changes.writeErrors.WRITE_REQUEST_INVALID': 'Запрос записи некорректен.',
+  'changes.writeErrors.WRITE_SNAPSHOT_STALE':
+    'Репозиторий изменился. Обновите изменения и повторите попытку.',
+  'changes.writeErrors.WRITE_SNAPSHOT_UNAVAILABLE':
+    'Не удалось безопасно прочитать снимок состояния репозитория.',
+  'changes.writeErrors.REPOSITORY_WRITE_IN_PROGRESS':
+    'Для этого репозитория уже выполняется операция записи.',
+  'changes.writeErrors.REPOSITORY_RECOVERY_BLOCKED':
+    'Запись в этом репозитории временно заблокирована. Требуется проверка состояния восстановления (Recovery).',
+  'changes.writeErrors.REPOSITORY_ADMISSION_UNCERTAIN':
+    'Результат предыдущей записи не подтверждён. Запись остаётся заблокированной до проверки восстановления (Recovery).',
+  'changes.writeErrors.RECOVERY_INSPECTION_IN_PROGRESS':
+    'Для этого репозитория уже выполняется ручная проверка восстановления.',
+  'changes.writeErrors.REPOSITORY_LOCKED':
+    'Обнаружены lock-файлы репозитория; они не удаляются автоматически.',
+  'changes.writeErrors.WRITE_OUTCOME_UNCONFIRMED':
+    'Результат записи не подтверждён; требуется проверка recovery.',
+  'changes.writeErrors.UNMERGED_PATH_UNSUPPORTED':
+    'Неразрешённые конфликтные пути не поддерживаются.',
+  'changes.writeErrors.UNSUPPORTED_PATH_KIND':
+    'Выбранный путь имеет неподдерживаемый тип файла.',
+  'changes.writeErrors.UNBORN_HEAD_UNSTAGE_UNSUPPORTED':
+    'Удаление из индекса недоступно до первого коммита.',
+  'changes.writeErrors.NOTHING_TO_STAGE':
+    'У выбранных файлов нет изменений для индексации.',
+  'changes.writeErrors.NOTHING_TO_UNSTAGE':
+    'У выбранных файлов нет проиндексированных изменений.',
+  'changes.writeErrors.NOTHING_TO_COMMIT':
+    'Нет проиндексированных изменений для коммита.',
+  'changes.writeErrors.COMMIT_MESSAGE_INVALID':
+    'Введите непустое сообщение до 64 КиБ без NUL-символов.',
+  'changes.writeErrors.GIT_REPOSITORY_INVALID':
+    'Не удалось проверить идентификатор репозитория.',
+  'changes.writeErrors.GIT_EXECUTABLE_NOT_FOUND':
+    'Git не установлен или не найден.',
+  'changes.writeErrors.GIT_CANCELLED': 'Операция записи Git отменена.',
   'changes.errors.default': 'Не удалось выполнить запрос изменений.',
   'changes.errors.VALIDATION_ERROR': 'Запрос изменений некорректен.',
   'changes.errors.GIT_REPOSITORY_NOT_FOUND': 'Репозиторий не найден.',

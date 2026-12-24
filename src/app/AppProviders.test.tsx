@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -16,6 +16,7 @@ import { AppShell } from './AppShell';
 import { AppProviders } from './AppProviders';
 import appStyles from './AppShell.module.css';
 import { resetUiStore } from '../test/testUtils';
+import { useAppStore } from '../stores/appStore';
 import { isRecord, type GetAppInfoResponse, type SettingsDto } from '../types/ipc';
 
 const mockedInvoke = vi.mocked(invoke);
@@ -24,7 +25,7 @@ const mockedListen = vi.mocked(listen);
 const appInfo: GetAppInfoResponse = {
   name: 'ezgitgui',
   version: '0.1.0',
-  ipcProtocolVersion: 1,
+  ipcProtocolVersion: 2,
   schemaVersion: 1,
 };
 
@@ -33,8 +34,40 @@ function setupBackend(initial: SettingsDto) {
   const info = appInfo;
   let failAppInfo = false;
   let settingsGetCalls = 0;
+  let nextOperation = 1;
+  const statusCalls: string[] = [];
   mockedInvoke.mockImplementation(async (command: string, args?: InvokeArgs) => {
     switch (command) {
+      case 'git_get_repository_state':
+        return {
+          admissionState: 'open',
+          recoveryRequired: false,
+          writeAllowed: true,
+          recoveryIssues: [],
+        };
+      case 'git_start_status': {
+        const request = isRecord(args) ? args.request : undefined;
+        if (isRecord(request) && typeof request.repositoryPath === 'string') {
+          statusCalls.push(request.repositoryPath);
+        }
+        return { operationId: String(nextOperation++), state: 'running' };
+      }
+      case 'git_get_operation': {
+        const request = isRecord(args) ? args.request : undefined;
+        const operationId =
+          isRecord(request) && typeof request.operationId === 'string'
+            ? request.operationId
+            : '1';
+        return {
+          operationId,
+          state: 'succeeded',
+          sequence: 1,
+          status: { files: [] },
+          fileDiff: null,
+          writeResult: null,
+          error: null,
+        };
+      }
       case 'app_get_info':
         if (failAppInfo) {
           throw {
@@ -82,6 +115,7 @@ function setupBackend(initial: SettingsDto) {
       failAppInfo = value;
     },
     settingsGetCalls: () => settingsGetCalls,
+    statusCalls: () => statusCalls,
     info: () => info,
   };
 }
@@ -199,7 +233,7 @@ describe('AppProviders + AppShell', () => {
     await user.click(screen.getByRole('button', { name: 'Settings' }));
     await screen.findByLabelText('Language');
     const before = (mockedInvoke.mock.calls.filter(([cmd]) => cmd === 'settings_get')).length;
-    await user.click(screen.getByRole('button', { name: 'App Info' }));
+    await user.click(screen.getByRole('button', { name: 'About' }));
     await screen.findByText('Application information');
     await user.click(screen.getByRole('button', { name: 'Settings' }));
     await screen.findByLabelText('Language');
@@ -208,5 +242,93 @@ describe('AppProviders + AppShell', () => {
         mockedInvoke.mock.calls.filter(([cmd]) => cmd === 'settings_get').length,
       ).toBeGreaterThan(before),
     );
+  });
+
+  it('keeps the repository field visible and active context persistent across tabs', async () => {
+    const backend = setupBackend({ locale: 'en', theme: 'system', mode: 'simple' });
+    const user = userEvent.setup();
+    render(
+      <AppProviders>
+        <AppShell />
+      </AppProviders>,
+    );
+    await screen.findByText('Application information');
+    const repositoryInput = screen.getByLabelText('Repository path');
+    expect(repositoryInput).toBeVisible();
+    expect(useAppStore.getState().activeRepositoryPath).toBe('');
+
+    await user.type(repositoryInput, 'C:/repo');
+    await user.click(screen.getByRole('button', { name: 'Open' }));
+    expect(await screen.findByText('Active repository: C:/repo')).toBeVisible();
+    expect(useAppStore.getState().activeRepositoryPath).toBe('C:/repo');
+    expect(mockedInvoke).toHaveBeenCalledWith('git_get_repository_state', {
+      request: { repositoryPath: 'C:/repo' },
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Changes' }));
+    expect(await screen.findByRole('heading', { name: 'Changes' })).toBeVisible();
+    expect(screen.getByLabelText('Repository path')).toBe(repositoryInput);
+    expect(repositoryInput).toHaveValue('C:/repo');
+    await waitFor(() =>
+      expect(backend.statusCalls()).toContain('C:/repo'),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Git Operations' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Git Operations' }),
+    ).toBeVisible();
+    expect(screen.getByLabelText('Repository path')).toBe(repositoryInput);
+    expect(repositoryInput).toHaveValue('C:/repo');
+    expect(useAppStore.getState().activeRepositoryPath).toBe('C:/repo');
+    expect(
+      await screen.findByRole('button', { name: /Stage selected/ }),
+    ).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'About' }));
+    expect(await screen.findByText('Application information')).toBeVisible();
+    expect(screen.getByLabelText('Repository path')).toBeVisible();
+    expect(screen.getByLabelText('Repository path')).toHaveValue('C:/repo');
+    expect(useAppStore.getState().activeRepositoryPath).toBe('C:/repo');
+  });
+
+  it('renders tabs in Changes → Git Operations → Settings → About order with localized active state', async () => {
+    const cases = [
+      {
+        settings: { locale: 'en', theme: 'system', mode: 'simple' } as SettingsDto,
+        navLabel: 'Primary navigation',
+        labels: ['Changes', 'Git Operations', 'Settings', 'About'],
+      },
+      {
+        settings: { locale: 'ru', theme: 'system', mode: 'simple' } as SettingsDto,
+        navLabel: 'Основная навигация',
+        labels: ['Изменения', 'Git-операции', 'Настройки', 'О приложении'],
+      },
+    ];
+    for (const item of cases) {
+      resetUiStore();
+      setupBackend(item.settings);
+      const user = userEvent.setup();
+      const view = render(
+        <AppProviders>
+          <AppShell />
+        </AppProviders>,
+      );
+      const nav = await screen.findByRole('navigation', {
+        name: item.navLabel,
+      });
+      const buttons = within(nav).getAllByRole('button');
+      expect(
+        buttons.map(
+          (button) =>
+            button.querySelector('span:last-child')?.textContent?.trim(),
+        ),
+      ).toEqual(item.labels);
+      expect(buttons[3]).toHaveAttribute('aria-current', 'page');
+      await user.click(buttons[1]!);
+      expect(buttons[1]).toHaveAttribute('aria-current', 'page');
+      expect(buttons[3]).not.toHaveAttribute('aria-current');
+      expect(useAppStore.getState().activeSection).toBe('operations');
+      view.unmount();
+    }
   });
 });

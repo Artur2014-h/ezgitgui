@@ -8,7 +8,10 @@ use crate::app::state::AppState;
 use crate::application::app_info::AppInfo;
 use crate::application::changes::ChangesService;
 use crate::application::diagnostics::sanitize_message;
+use crate::application::durable_launch::DurableLauncher;
 use crate::application::git_ports::GitChangesPort;
+use crate::application::local_write::LocalWriteService;
+use crate::application::manual_recovery::ManualRecoveryService;
 use crate::application::operations::{OperationRegistry, OperationShutdownReport};
 use crate::application::recovery::{
     run_startup_local_inspection, LocalJobInspector, RecoveryJournalStore, RecoveryService,
@@ -19,7 +22,9 @@ use crate::infrastructure::database::SqliteSettingsRepository;
 use crate::infrastructure::database::{self, Database, ShutdownReport, StartupError};
 use crate::infrastructure::database::{CleanupErrors, DbError};
 use crate::infrastructure::filesystem::paths::AppPaths;
-use crate::infrastructure::git::{CliGitChangesAdapter, WindowsLocalJobInspector};
+use crate::infrastructure::git::{
+    new_windows_job_launcher, CliGitChangesAdapter, CliLocalWriteAdapter, WindowsLocalJobInspector,
+};
 
 fn report_early_failure(
     logs_dir: Option<&Path>,
@@ -72,18 +77,34 @@ pub fn run_inner() -> u8 {
             return 1;
         }
     };
-    let recovery = match initialize_recovery(&database, paths.logs_dir()) {
+    let recovery = Arc::new(match initialize_recovery(&database, paths.logs_dir()) {
         Ok(recovery) => recovery,
         Err(()) => return 1,
-    };
-    let lifecycle_recovery = recovery.clone();
+    });
+    let lifecycle_recovery = Arc::clone(&recovery);
     let lifecycle_db = database.clone();
-    let repository = Arc::new(SqliteSettingsRepository::new(database));
+    let repository = Arc::new(SqliteSettingsRepository::new(database.clone()));
     let settings = SettingsService::new(repository);
     let changes_port: Arc<dyn GitChangesPort> = Arc::new(CliGitChangesAdapter::new());
     let changes = ChangesService::new(changes_port);
+    let journal: Arc<dyn RecoveryJournalStore> = Arc::new(database);
+    let write_launcher = DurableLauncher::new(Arc::clone(&journal), new_windows_job_launcher());
+    let writes = Arc::new(LocalWriteService::new(
+        Arc::new(CliLocalWriteAdapter::new()),
+        Arc::clone(&recovery),
+        write_launcher,
+    ));
+    let manual_recovery = Arc::new(ManualRecoveryService::new(
+        Arc::clone(&recovery),
+        Arc::clone(&journal),
+        Arc::new(CliLocalWriteAdapter::new()),
+    ));
     let operation_events = Arc::new(TauriOperationEventSink::new());
-    let operations = Arc::new(OperationRegistry::new(changes, operation_events.clone()));
+    let operations = Arc::new(OperationRegistry::new_with_writes(
+        changes,
+        writes,
+        operation_events.clone(),
+    ));
     let lifecycle_operations = Arc::clone(&operations);
     let app_state = AppState::new(
         AppInfo::current(
@@ -93,7 +114,8 @@ pub fn run_inner() -> u8 {
         settings,
         crate::application::diagnostics::DiagnosticService::new(),
         operations,
-        Arc::new(recovery),
+        Arc::clone(&recovery),
+        manual_recovery,
     );
 
     let setup_events = Arc::clone(&operation_events);
@@ -117,7 +139,13 @@ pub fn run_inner() -> u8 {
             crate::commands::changes::git_start_status,
             crate::commands::changes::git_start_file_diff,
             crate::commands::changes::git_get_operation,
-            crate::commands::changes::git_cancel_operation
+            crate::commands::changes::git_cancel_operation,
+            crate::commands::local_write::git_preflight_write,
+            crate::commands::local_write::git_get_repository_state,
+            crate::commands::local_write::git_resolve_manual_recovery,
+            crate::commands::local_write::git_start_stage,
+            crate::commands::local_write::git_start_unstage,
+            crate::commands::local_write::git_start_commit
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {
@@ -131,14 +159,18 @@ pub fn run_inner() -> u8 {
             );
             lifecycle_recovery.begin_closing();
             let operations_report = shutdown_operations(&lifecycle_operations);
-            log_operation_shutdown(&operations_report);
+            let operations_complete = log_operation_shutdown(&operations_report);
             report_early_failure(
                 Some(paths.logs_dir()),
                 "TAURI_BUILD_FAILED",
                 &error.to_string(),
                 &[],
             );
-            if let Err(shutdown_error) = shutdown_database(&lifecycle_db) {
+            if !operations_complete {
+                let message = "EasyGit: database shutdown skipped because Git operations are still unconfirmed";
+                tracing::error!(component = "app", operation = "shutdown", "{message}");
+                crate::logging::diagnostics::critical(message);
+            } else if let Err(shutdown_error) = shutdown_database(&lifecycle_db) {
                 tracing::error!(
                     component = "app",
                     operation = "shutdown",
@@ -163,6 +195,13 @@ pub fn run_inner() -> u8 {
     lifecycle_recovery.begin_closing();
     let operations_report = shutdown_operations(&lifecycle_operations);
     let operations_complete = log_operation_shutdown(&operations_report);
+    if !operations_complete {
+        let message =
+            "EasyGit: database shutdown skipped because Git operations are still unconfirmed";
+        tracing::error!(component = "app", operation = "shutdown", "{message}");
+        crate::logging::diagnostics::critical(message);
+        return 1;
+    }
 
     match shutdown_database(&lifecycle_db) {
         Ok(report) => {
@@ -249,6 +288,7 @@ fn initialize_recovery(database: &Database, logs_dir: &Path) -> Result<RecoveryS
                     confirmed = report.confirmed,
                     skipped = report.skipped,
                     inspection_errors = report.failed,
+                    launch_failures_blocked = report.launch_failures_blocked,
                     "unresolved recovery journal entries restored; affected repositories remain blocked for write/remote operations"
                 );
             }
@@ -454,6 +494,76 @@ mod tests {
         let coordinator = initialize_recovery(&db, &logs).expect("initialize recovery");
         assert!(coordinator.blocks_write_or_remote("repo"));
         assert_eq!(coordinator.unresolved_count(), 1);
+        tauri::async_runtime::block_on(db.shutdown()).expect("shutdown");
+    }
+
+    #[test]
+    fn initialize_recovery_preserves_trusted_launch_failure_block_without_auto_resolving() {
+        use crate::domain::recovery::{
+            ConfirmationMethod, ConfirmedProcessState, NewRecoveryEntry, OperationOutcome,
+            OperationRecoveryKind, ProcessConfirmation, ProcessState, RecoveryBaseline,
+            RecoveryJournalEntry, RecoveryPayload, RecoveryPhase, RecoveryRequirement,
+            RecoveryState, LAUNCH_FAILURE_VERIFICATION_REQUIRED,
+        };
+        let root = tempfile::tempdir().expect("tempdir");
+        let db_path = root.path().join("data").join("easygit.db");
+        let backups = root.path().join("backups");
+        let logs = root.path().join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        let db = Database::open(
+            &db_path,
+            &backups,
+            crate::infrastructure::database::MIGRATIONS,
+            crate::infrastructure::database::StartupMode::FirstLaunch,
+        )
+        .expect("open");
+        let job_name = "EasyGitJob-launch-failure".to_owned();
+        let entry = NewRecoveryEntry {
+            operation_id: "1".to_owned(),
+            repository_key: "repo".to_owned(),
+            kind: OperationRecoveryKind::Stage,
+            job_name: job_name.clone(),
+            baseline: RecoveryBaseline::default(),
+            payload: RecoveryPayload::default(),
+        };
+        tauri::async_runtime::block_on(db.prepare_recovery_entry(entry)).expect("prepare");
+        let confirmation = ProcessConfirmation::confirmed_for_tests(
+            ConfirmedProcessState::NotCreated,
+            Some(job_name),
+            None,
+            None,
+            None,
+            None,
+            ConfirmationMethod::NoProcessCreated,
+            Vec::new(),
+            100,
+        )
+        .expect("not-created confirmation");
+        tauri::async_runtime::block_on(db.confirm_process_state("1", confirmation))
+            .expect("confirm not created");
+        tauri::async_runtime::block_on(db.record_terminal_outcome("1", OperationOutcome::Failed))
+            .expect("record failed");
+        tauri::async_runtime::block_on(db.block_recovery_entry(
+            "1",
+            vec![RecoveryRequirement::new(
+                LAUNCH_FAILURE_VERIFICATION_REQUIRED,
+                "Launch failed; recovery verification is required before resolution",
+            )],
+        ))
+        .expect("block");
+        let coordinator = initialize_recovery(&db, &logs).expect("initialize recovery");
+        assert!(coordinator.blocks_write_or_remote("repo"));
+        assert_eq!(coordinator.unresolved_count(), 1);
+        let stored: Vec<RecoveryJournalEntry> =
+            tauri::async_runtime::block_on(db.load_unresolved_recovery_entries()).expect("load");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].phase, RecoveryPhase::OutcomeRecorded);
+        assert_eq!(stored[0].process_state, ProcessState::NotCreated);
+        assert_eq!(stored[0].outcome, Some(OperationOutcome::Failed));
+        assert_eq!(stored[0].recovery_state, RecoveryState::Blocked);
+        assert!(stored[0].process_confirmation.is_some());
+        assert!(stored[0].recovery_verification.is_none());
+        assert!(stored[0].resolved_at.is_none());
         tauri::async_runtime::block_on(db.shutdown()).expect("shutdown");
     }
 

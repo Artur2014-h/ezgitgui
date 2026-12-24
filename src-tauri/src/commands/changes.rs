@@ -12,6 +12,7 @@ use crate::application::operations::{
     CancelOperationResult, OperationId, OperationRegistry, OperationResult, OperationSnapshot,
     OperationState, StartedOperation,
 };
+use crate::commands::local_write::WriteOperationResultDto;
 use crate::commands::log_command_result;
 use crate::domain::changes::{
     ChangeStatus, ChangedFile, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffStats, FileDiff,
@@ -318,17 +319,23 @@ pub struct GetOperationResponse {
     pub sequence: u64,
     pub status: Option<GitStatusDto>,
     pub file_diff: Option<GitFileDiffDto>,
+    pub write_result: Option<WriteOperationResultDto>,
     pub error: Option<AppError>,
 }
 
 impl From<OperationSnapshot> for GetOperationResponse {
     fn from(value: OperationSnapshot) -> Self {
-        let (status, file_diff) = match value.result() {
+        let (status, file_diff, write_result) = match value.result() {
             Some(OperationResult::Status(files)) => {
-                (Some(GitStatusDto::from(files.as_slice())), None)
+                (Some(GitStatusDto::from(files.as_slice())), None, None)
             }
-            Some(OperationResult::FileDiff(diff)) => (None, Some(GitFileDiffDto::from(diff))),
-            None => (None, None),
+            Some(OperationResult::FileDiff(diff)) => (None, Some(GitFileDiffDto::from(diff)), None),
+            Some(OperationResult::Write(result)) => (
+                None,
+                None,
+                Some(WriteOperationResultDto::from(result.clone())),
+            ),
+            None => (None, None, None),
         };
         Self {
             operation_id: value.id().into(),
@@ -336,6 +343,7 @@ impl From<OperationSnapshot> for GetOperationResponse {
             sequence: value.sequence(),
             status,
             file_diff,
+            write_result,
             error: value
                 .error()
                 .map(|error| error.to_app_error("git.get_operation")),

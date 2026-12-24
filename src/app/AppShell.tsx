@@ -3,14 +3,19 @@ import { useEffect } from 'react';
 import { StatusBar } from '../components/StatusBar';
 import { AppInfoPage } from '../features/app-info/AppInfoPage';
 import { ChangesPage } from '../features/changes/ChangesPage';
+import { OperationsPage } from '../features/operations/OperationsPage';
 import { SettingsPage } from '../features/settings/SettingsPage';
 import { useI18n } from '../i18n';
 import { useAppStore, type AppSection } from '../stores/appStore';
 import styles from './AppShell.module.css';
+import { RepositoryContextBar } from './RepositoryContextBar';
 
 export function AppShell() {
   const { t } = useI18n();
   const activeSection = useAppStore((state) => state.activeSection);
+  const activeRepositoryPath = useAppStore(
+    (state) => state.activeRepositoryPath,
+  );
   const sidebarCollapsed = useAppStore((state) => state.sidebarCollapsed);
   const settingsDirty = useAppStore((state) => state.settingsDirty);
   const notification = useAppStore((state) => state.notification);
@@ -47,9 +52,11 @@ export function AppShell() {
   const sectionTitle =
     activeSection === 'settings'
       ? t('nav.settings')
-      : activeSection === 'changes'
-        ? t('nav.changes')
-        : t('nav.appInfo');
+      : activeSection === 'operations'
+        ? t('nav.operations')
+        : activeSection === 'changes'
+          ? t('nav.changes')
+          : t('nav.appInfo');
 
   return (
     <div
@@ -72,16 +79,30 @@ export function AppShell() {
           <button
             type="button"
             className={`${styles.navItem} ${
-              activeSection === 'app-info' ? styles.navItemActive : ''
+              activeSection === 'changes' ? styles.navItemActive : ''
             }`}
-            onClick={() => navigate('app-info')}
-            aria-current={activeSection === 'app-info' ? 'page' : undefined}
-            title={sidebarCollapsed ? t('nav.appInfo') : undefined}
+            onClick={() => navigate('changes')}
+            aria-current={activeSection === 'changes' ? 'page' : undefined}
+            title={sidebarCollapsed ? t('nav.changes') : undefined}
           >
             <span className={styles.navIcon} aria-hidden="true">
-              i
+              Δ
             </span>
-            {!sidebarCollapsed ? <span>{t('nav.appInfo')}</span> : null}
+            {!sidebarCollapsed ? <span>{t('nav.changes')}</span> : null}
+          </button>
+          <button
+            type="button"
+            className={`${styles.navItem} ${
+              activeSection === 'operations' ? styles.navItemActive : ''
+            }`}
+            onClick={() => navigate('operations')}
+            aria-current={activeSection === 'operations' ? 'page' : undefined}
+            title={sidebarCollapsed ? t('nav.operations') : undefined}
+          >
+            <span className={styles.navIcon} aria-hidden="true">
+              G
+            </span>
+            {!sidebarCollapsed ? <span>{t('nav.operations')}</span> : null}
           </button>
           <button
             type="button"
@@ -100,39 +121,44 @@ export function AppShell() {
           <button
             type="button"
             className={`${styles.navItem} ${
-              activeSection === 'changes' ? styles.navItemActive : ''
+              activeSection === 'app-info' ? styles.navItemActive : ''
             }`}
-            onClick={() => navigate('changes')}
-            aria-current={activeSection === 'changes' ? 'page' : undefined}
-            title={sidebarCollapsed ? t('nav.changes') : undefined}
+            onClick={() => navigate('app-info')}
+            aria-current={activeSection === 'app-info' ? 'page' : undefined}
+            title={sidebarCollapsed ? t('nav.appInfo') : undefined}
           >
             <span className={styles.navIcon} aria-hidden="true">
-              ±
+              i
             </span>
-            {!sidebarCollapsed ? <span>{t('nav.changes')}</span> : null}
+            {!sidebarCollapsed ? <span>{t('nav.appInfo')}</span> : null}
           </button>
         </nav>
       </aside>
 
       <div className={styles.workspace}>
         <header className={styles.topbar}>
-          <button
-            type="button"
-            className={styles.collapseButton}
-            onClick={toggleSidebar}
-            aria-label={
-              sidebarCollapsed ? t('shell.expand') : t('shell.collapse')
-            }
-            title={sidebarCollapsed ? t('shell.expand') : t('shell.collapse')}
-          >
-            {sidebarCollapsed ? '»' : '«'}
-          </button>
-          <span className={styles.topbarTitle}>{sectionTitle}</span>
+          <div className={styles.topbarMain}>
+            <button
+              type="button"
+              className={styles.collapseButton}
+              onClick={toggleSidebar}
+              aria-label={
+                sidebarCollapsed ? t('shell.expand') : t('shell.collapse')
+              }
+              title={sidebarCollapsed ? t('shell.expand') : t('shell.collapse')}
+            >
+              {sidebarCollapsed ? '>' : '<'}
+            </button>
+            <span className={styles.topbarTitle}>{sectionTitle}</span>
+          </div>
+          <RepositoryContextBar />
         </header>
 
         <main
           className={`${styles.content} ${
-            activeSection === 'changes' ? styles.contentChanges : ''
+            activeSection === 'changes' || activeSection === 'operations'
+              ? styles.contentChanges
+              : ''
           }`}
           id="main-content"
           aria-label={t('shell.content')}
@@ -140,8 +166,10 @@ export function AppShell() {
         >
           {activeSection === 'settings' ? (
             <SettingsPage />
+          ) : activeSection === 'operations' ? (
+            <OperationsPage key={activeRepositoryPath} />
           ) : activeSection === 'changes' ? (
-            <ChangesPage />
+            <ChangesPage key={activeRepositoryPath} />
           ) : (
             <AppInfoPage />
           )}

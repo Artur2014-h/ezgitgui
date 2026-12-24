@@ -8,6 +8,12 @@ vi.mock('../../services/ipc/changesService', () => ({
   startGitFileDiff: vi.fn(),
   getGitOperation: vi.fn(),
   cancelGitOperation: vi.fn(),
+  getRepositoryState: vi.fn(),
+  preflightWrite: vi.fn(),
+  resolveManualRecovery: vi.fn(),
+  startGitStage: vi.fn(),
+  startGitUnstage: vi.fn(),
+  startGitCommit: vi.fn(),
 }));
 vi.mock('../../services/events/gitOperationEvents', () => ({
   subscribeGitOperationUpdated: vi.fn(),
@@ -19,6 +25,7 @@ vi.mock('../../services/ipc/diagnosticsService', () => ({
 import {
   cancelGitOperation,
   getGitOperation,
+  getRepositoryState,
   startGitFileDiff,
   startGitStatus,
 } from '../../services/ipc/changesService';
@@ -43,6 +50,7 @@ const mockedStartStatus = vi.mocked(startGitStatus);
 const mockedStartDiff = vi.mocked(startGitFileDiff);
 const mockedGetOperation = vi.mocked(getGitOperation);
 const mockedCancel = vi.mocked(cancelGitOperation);
+const mockedGetRepositoryState = vi.mocked(getRepositoryState);
 const mockedSubscribe = vi.mocked(subscribeGitOperationUpdated);
 
 const files: ChangedFileDto[] = [
@@ -123,6 +131,7 @@ function succeededStatus(
     sequence: 2,
     status: { files: statusFiles },
     fileDiff: null,
+    writeResult: null,
     error: null,
   };
 }
@@ -137,6 +146,7 @@ function succeededDiff(
     sequence: 2,
     status: null,
     fileDiff: diff,
+    writeResult: null,
     error: null,
   };
 }
@@ -214,6 +224,7 @@ function runningOperation(operationId: OperationIdDto): GetOperationResponse {
     sequence: 1,
     status: null,
     fileDiff: null,
+    writeResult: null,
     error: null,
   };
 }
@@ -225,6 +236,13 @@ describe('ChangesPage', () => {
     mockedStartDiff.mockReset();
     mockedGetOperation.mockReset();
     mockedCancel.mockReset();
+    mockedGetRepositoryState.mockReset();
+    mockedGetRepositoryState.mockResolvedValue({
+      admissionState: 'open',
+      recoveryRequired: false,
+      writeAllowed: true,
+      recoveryIssues: [],
+    });
     mockedSubscribe.mockReset();
   });
 
@@ -236,13 +254,14 @@ describe('ChangesPage', () => {
     expect(screen.getByText('No repository selected')).toBeVisible();
     expect(mockedStartStatus).not.toHaveBeenCalled();
 
-    await user.type(
-      screen.getByLabelText('Repository path'),
-      'C:/repo',
-    );
-    await user.click(screen.getByRole('button', { name: 'Load' }));
+    act(() => {
+      useAppStore.getState().setActiveRepositoryPath('C:/repo');
+    });
 
-    expect(mockedStartStatus).toHaveBeenCalledWith('C:/repo');
+    expect(await waitFor(() => {
+      expect(mockedStartStatus).toHaveBeenCalledWith('C:/repo');
+      return true;
+    })).toBe(true);
     const fileButton = await waitForFileList();
     expect(fileButton).toHaveAttribute('aria-pressed', 'false');
 
@@ -288,8 +307,19 @@ describe('ChangesPage', () => {
     });
   });
 
+  it('does not duplicate Git write controls in the Changes tab', async () => {
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
+    installImmediateBackend(files);
+    renderWithQuery(<ChangesPage />);
+    await waitForFileList();
+    expect(screen.queryByRole('button', { name: /Stage selected/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Unstage selected/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Commit staged/ })).toBeNull();
+    expect(screen.queryByLabelText('Commit message')).toBeNull();
+  });
+
   it('shows no-changes empty state and reloads status on refresh', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/empty' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/empty' });
     let request = 0;
     let nextId = 1;
     const results = new Map<string, GetOperationResponse>();
@@ -326,7 +356,7 @@ describe('ChangesPage', () => {
   });
 
   it('renders localized status errors without leaking raw backend details and retries', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/missing' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/missing' });
     mockedStartStatus.mockRejectedValueOnce({
       category: 'NotFound',
       code: 'GIT_REPOSITORY_NOT_FOUND',
@@ -349,7 +379,7 @@ describe('ChangesPage', () => {
   });
 
   it('shows failed operation error state and supports diff error retry', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     let nextId = 1;
     const results = new Map<string, GetOperationResponse>();
     mockedStartStatus.mockImplementation(async () => {
@@ -360,6 +390,7 @@ describe('ChangesPage', () => {
         sequence: 2,
         status: null,
         fileDiff: null,
+        writeResult: null,
         error: {
           category: 'Internal',
           code: 'GIT_EXECUTION_FAILED',
@@ -379,6 +410,7 @@ describe('ChangesPage', () => {
           sequence: 2,
           status: null,
           fileDiff: null,
+          writeResult: null,
           error: {
             category: 'Internal',
             code: 'GIT_OUTPUT_INVALID',
@@ -399,13 +431,14 @@ describe('ChangesPage', () => {
   });
 
   it('cancels a running status operation through IPC and handles cancelled state', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     let statusState: GetOperationResponse = {
       operationId: '1',
       state: 'running',
       sequence: 1,
       status: null,
       fileDiff: null,
+      writeResult: null,
       error: null,
     };
     mockedStartStatus.mockResolvedValue({ operationId: '1', state: 'running' });
@@ -417,6 +450,7 @@ describe('ChangesPage', () => {
         sequence: 3,
         status: null,
         fileDiff: null,
+        writeResult: null,
         error: {
           category: 'Unavailable',
           code: 'GIT_CANCELLED',
@@ -442,7 +476,7 @@ describe('ChangesPage', () => {
   });
 
   it('applies terminal operation events and fetches the result', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     let eventHandler: ((event: GitOperationUpdatedEvent) => void) | undefined;
     const unlisten = vi.fn();
     mockedStartStatus.mockResolvedValue({ operationId: '1', state: 'running' });
@@ -453,6 +487,7 @@ describe('ChangesPage', () => {
         sequence: 1,
         status: null,
         fileDiff: null,
+        writeResult: null,
         error: null,
       })
       .mockResolvedValueOnce(succeededStatus('1', files));
@@ -481,7 +516,7 @@ describe('ChangesPage', () => {
   });
 
   it('ignores stale diff response after rapid file switching', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     const statusOp: StartGitOperationResponse = {
       operationId: 'status-1',
       state: 'running',
@@ -531,7 +566,7 @@ describe('ChangesPage', () => {
   });
 
   it('reloads diff on refresh while loading diff and ignores late old result', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     const statusResults = new Map<string, GetOperationResponse>();
     let nextStatusId = 1;
     mockedStartStatus.mockImplementation(async () => {
@@ -583,7 +618,7 @@ describe('ChangesPage', () => {
   });
 
   it('clears old repository state and loads the newly selected repository', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo-one' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo-one' });
     const statusById = new Map<OperationIdDto, GetOperationResponse>();
     let nextStatus = 1;
     mockedStartStatus.mockImplementation(async (repositoryPath) => {
@@ -615,13 +650,11 @@ describe('ChangesPage', () => {
     });
     mockedSubscribe.mockResolvedValue(vi.fn());
 
-    const user = userEvent.setup();
     const { queryClient } = renderWithQuery(<ChangesPage />);
     expect(await waitForFileList()).toBeVisible();
-    const input = screen.getByLabelText('Repository path');
-    await user.clear(input);
-    await user.type(input, 'C:/repo-two');
-    await user.click(screen.getByRole('button', { name: 'Load' }));
+    act(() => {
+      useAppStore.getState().setActiveRepositoryPath('C:/repo-two');
+    });
     expect(
       await screen.findByRole('button', { name: /second\.txt/ }),
     ).toBeVisible();
@@ -640,8 +673,6 @@ describe('ChangesPage', () => {
     expect(
       screen.getByRole('heading', { level: 1, name: 'Изменения' }),
     ).toBeVisible();
-    expect(screen.getByLabelText('Путь к репозиторию')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Открыть' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Общий' })).toHaveAttribute(
       'aria-pressed',
       'true',
@@ -649,8 +680,9 @@ describe('ChangesPage', () => {
     expect(screen.getByRole('button', { name: 'Рядом' })).toBeVisible();
     expect(screen.getByText('Репозиторий не выбран')).toBeVisible();
 
-    await user.type(screen.getByLabelText('Путь к репозиторию'), 'C:/repo');
-    await user.click(screen.getByRole('button', { name: 'Открыть' }));
+    act(() => {
+      useAppStore.getState().setActiveRepositoryPath('C:/repo');
+    });
     const fileButton = await screen.findByRole('button', {
       name: /src\/lib\.rs/,
     });
@@ -683,7 +715,7 @@ describe('ChangesPage', () => {
   });
 
   it('cancels a running status operation on unmount', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     mockedStartStatus.mockResolvedValue({
       operationId: 'status-1',
       state: 'running',
@@ -708,7 +740,7 @@ describe('ChangesPage', () => {
   });
 
   it('cancels a running diff operation on unmount without cancelling terminal status', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     mockedStartStatus.mockResolvedValue({
       operationId: 'status-1',
       state: 'running',
@@ -742,7 +774,7 @@ describe('ChangesPage', () => {
   });
 
   it('cancels the previous status operation on Refresh before starting a new one', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     let nextStatus = 1;
     mockedStartStatus.mockImplementation(async () => ({
       operationId: `status-${nextStatus++}`,
@@ -772,7 +804,7 @@ describe('ChangesPage', () => {
   });
 
   it('cancels the old status operation when the repository changes', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo-one' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo-one' });
     mockedStartStatus.mockImplementation(async (repositoryPath) => ({
       operationId: repositoryPath === 'C:/repo-one' ? 'status-1' : 'status-2',
       state: 'running',
@@ -787,16 +819,14 @@ describe('ChangesPage', () => {
     }));
     mockedSubscribe.mockResolvedValue(vi.fn());
 
-    const user = userEvent.setup();
     renderWithQuery(<ChangesPage />);
     await screen.findByRole('button', { name: 'Cancel running operation' });
     await act(async () => {
       await Promise.resolve();
     });
-    const input = screen.getByLabelText('Repository path');
-    await user.clear(input);
-    await user.type(input, 'C:/repo-two');
-    await user.click(screen.getByRole('button', { name: 'Load' }));
+    act(() => {
+      useAppStore.getState().setActiveRepositoryPath('C:/repo-two');
+    });
     await waitFor(() =>
       expect(mockedStartStatus).toHaveBeenCalledWith('C:/repo-two'),
     );
@@ -804,7 +834,7 @@ describe('ChangesPage', () => {
   });
 
   it('cancels the previous diff operation when another file is selected', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     mockedStartStatus.mockResolvedValue({
       operationId: 'status-1',
       state: 'running',
@@ -838,7 +868,7 @@ describe('ChangesPage', () => {
   });
 
   it('cancels the previous diff operation when the scope changes', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     mockedStartStatus.mockResolvedValue({
       operationId: 'status-1',
       state: 'running',
@@ -879,7 +909,7 @@ describe('ChangesPage', () => {
   });
 
   it('cancels an operation whose operationId arrives after unmount', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     const lateStart = deferred<StartGitOperationResponse>();
     mockedStartStatus.mockReturnValue(lateStart.promise);
     mockedCancel.mockImplementation(async (operationId) => ({
@@ -905,7 +935,7 @@ describe('ChangesPage', () => {
   });
 
   it('cancels a late operationId after the request was replaced', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     const firstStart = deferred<StartGitOperationResponse>();
     mockedStartStatus
       .mockReturnValueOnce(firstStart.promise)
@@ -942,7 +972,7 @@ describe('ChangesPage', () => {
   });
 
   it('does not start a duplicate status operation under React StrictMode remount', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     installImmediateBackend(files);
     renderWithQuery(
       <StrictMode>
@@ -954,7 +984,7 @@ describe('ChangesPage', () => {
   });
 
   it('starts a fresh status operation when ChangesPage is opened again normally', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     installImmediateBackend(files);
 
     const first = renderWithQuery(<ChangesPage />);
@@ -967,14 +997,10 @@ describe('ChangesPage', () => {
     expect(mockedStartStatus).toHaveBeenCalledTimes(2);
   });
 
-  it('does not send an IPC request for blank repository paths', async () => {
-    const user = userEvent.setup();
+  it('does not send an IPC request when no repository is active', async () => {
     renderWithQuery(<ChangesPage />);
-    const input = screen.getByLabelText('Repository path');
-    await user.type(input, '   ');
-    const loadButton = screen.getByRole('button', { name: 'Load' });
-    expect(loadButton).toBeDisabled();
-    fireEvent.submit(input.closest('form') as HTMLFormElement);
+    expect(screen.getByText('No repository selected')).toBeVisible();
+    expect(screen.queryByLabelText('Repository path')).toBeNull();
     await act(async () => {
       await Promise.resolve();
     });
@@ -995,6 +1021,7 @@ describe('ChangesPage', () => {
           sequence: 2,
           status: null,
           fileDiff: null,
+          writeResult: null,
           error: {
             category: 'Validation',
             code: 'GIT_REPOSITORY_INVALID',
@@ -1012,11 +1039,8 @@ describe('ChangesPage', () => {
     }));
     mockedSubscribe.mockResolvedValue(vi.fn());
 
-    const user = userEvent.setup();
+    useAppStore.setState({ activeRepositoryPath: 'C:/not-a-repo' });
     renderWithQuery(<ChangesPage />);
-    const input = screen.getByLabelText('Repository path');
-    await user.type(input, 'C:/not-a-repo');
-    await user.click(screen.getByRole('button', { name: 'Load' }));
     expect(
       await screen.findByRole('heading', { name: 'Could not load changes' }),
     ).toBeVisible();
@@ -1029,9 +1053,9 @@ describe('ChangesPage', () => {
       screen.queryByText(/repository root has no \.git entry/),
     ).toBeNull();
 
-    await user.clear(input);
-    await user.type(input, 'C:/repo');
-    await user.click(screen.getByRole('button', { name: 'Load' }));
+    act(() => {
+      useAppStore.getState().setActiveRepositoryPath('C:/repo');
+    });
     expect(await waitForFileList()).toBeVisible();
     expect(
       screen.queryByRole('heading', { name: 'Could not load changes' }),
@@ -1060,18 +1084,15 @@ describe('ChangesPage', () => {
     }));
     mockedSubscribe.mockResolvedValue(vi.fn());
 
-    const user = userEvent.setup();
+    useAppStore.setState({ activeRepositoryPath: 'C:/old-missing-repo' });
     renderWithQuery(<ChangesPage />);
-    const input = screen.getByLabelText('Repository path');
-    await user.type(input, 'C:/old-missing-repo');
-    await user.click(screen.getByRole('button', { name: 'Load' }));
     await waitFor(() =>
       expect(mockedGetOperation).toHaveBeenCalledWith('status-1'),
     );
 
-    await user.clear(input);
-    await user.type(input, 'C:/new-repo');
-    await user.click(screen.getByRole('button', { name: 'Load' }));
+    act(() => {
+      useAppStore.getState().setActiveRepositoryPath('C:/new-repo');
+    });
     expect(await waitForFileList()).toBeVisible();
     await waitFor(() =>
       expect(mockedCancel).toHaveBeenCalledWith('status-1'),
@@ -1084,6 +1105,7 @@ describe('ChangesPage', () => {
         sequence: 2,
         status: null,
         fileDiff: null,
+        writeResult: null,
         error: {
           category: 'Validation',
           code: 'GIT_REPOSITORY_INVALID',
@@ -1104,7 +1126,7 @@ describe('ChangesPage', () => {
   });
 
   it('uses fixed layout wrappers with independent file and diff scroll containers', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     const largeFiles: ChangedFileDto[] = Array.from(
       { length: 500 },
       (_, index) => ({
@@ -1186,7 +1208,7 @@ describe('ChangesPage', () => {
   });
 
   it('selects a file outside the visible window and keeps the list scroll position', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     const manyFiles: ChangedFileDto[] = Array.from({ length: 1000 }, (_, index) => ({
       path: `src/generated/file-${String(index).padStart(4, '0')}.ts`,
       originalPath: null,
@@ -1241,7 +1263,7 @@ describe('ChangesPage', () => {
     expect(screen.getByText('No repository selected')).toBeVisible();
     loading.unmount();
 
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     mockedStartStatus.mockResolvedValueOnce({
       operationId: 'status-1',
       state: 'running',
@@ -1270,7 +1292,7 @@ describe('ChangesPage', () => {
   });
 
   it('does not cancel a terminal status operation on Refresh', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     installImmediateBackend(files);
     mockedCancel.mockResolvedValue({
       operationId: 'unused',
@@ -1288,7 +1310,7 @@ describe('ChangesPage', () => {
   });
 
   it('does not cancel a terminal diff operation on Refresh, file or scope change', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     installImmediateBackend(files);
     mockedCancel.mockResolvedValue({
       operationId: 'unused',
@@ -1316,7 +1338,7 @@ describe('ChangesPage', () => {
   });
 
   it('does not cancel terminal status or diff operations on repository change', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     installImmediateBackend(files);
     mockedCancel.mockResolvedValue({
       operationId: 'unused',
@@ -1329,10 +1351,9 @@ describe('ChangesPage', () => {
     await user.click(await waitForFileList());
     expect(await screen.findByText('unstaged old')).toBeVisible();
 
-    const input = screen.getByLabelText('Repository path');
-    await user.clear(input);
-    await user.type(input, 'C:/repo-two');
-    await user.click(screen.getByRole('button', { name: 'Load' }));
+    act(() => {
+      useAppStore.getState().setActiveRepositoryPath('C:/repo-two');
+    });
     await waitFor(() =>
       expect(mockedStartStatus).toHaveBeenCalledWith('C:/repo-two'),
     );
@@ -1341,7 +1362,7 @@ describe('ChangesPage', () => {
   });
 
   it('does not cancel terminal operations when the generation changes again', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     installImmediateBackend(files);
     mockedCancel.mockResolvedValue({
       operationId: 'unused',
@@ -1360,7 +1381,7 @@ describe('ChangesPage', () => {
   });
 
   it('labels the diff panel meaningfully before a file is selected', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     installImmediateBackend(files);
     renderWithQuery(<ChangesPage />);
     await waitForFileList();
@@ -1371,7 +1392,7 @@ describe('ChangesPage', () => {
   });
 
   it('does not repeat cancellation on unmount after cancel was already requested', async () => {
-    useAppStore.setState({ changesRepositoryPath: 'C:/repo' });
+    useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     mockedStartStatus.mockResolvedValue({
       operationId: 'status-1',
       state: 'running',

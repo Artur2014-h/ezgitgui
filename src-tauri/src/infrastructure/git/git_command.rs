@@ -9,6 +9,14 @@ use super::path::RepositoryRoot;
 
 use crate::application::git_process::{REQUIRED_GIT_ENV, SAFE_PARENT_ENV_KEYS};
 
+/// Console processes launched by this GUI executable must never allocate a
+/// visible console window. `CREATE_NO_WINDOW` keeps stdio pipes and exit codes
+/// working while omitting console allocation; `CREATE_NEW_CONSOLE` is never
+/// used.
+#[cfg(windows)]
+pub(crate) const HIDDEN_CONSOLE_CREATION_FLAGS: u32 =
+    windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
 /// Typed, read-only Git command builder. The program is always `git`; callers
 /// cannot supply raw arguments, environment variables, executables or a
 /// working directory other than a validated `RepositoryRoot`.
@@ -97,14 +105,130 @@ impl GitCommand {
         self.operation_name
     }
 
+    fn local_read(
+        repository_root: &RepositoryRoot,
+        operation_name: &'static str,
+        args: &[&str],
+    ) -> Self {
+        let args = args.iter().map(OsString::from).collect();
+        Self {
+            repository_root: repository_root.clone(),
+            args,
+            operation_name,
+        }
+    }
+
+    pub(crate) fn local_toplevel(repository_root: &RepositoryRoot) -> Self {
+        Self::local_read(
+            repository_root,
+            "local.toplevel",
+            &["rev-parse", "--show-toplevel"],
+        )
+    }
+
+    pub(crate) fn local_is_inside_work_tree(repository_root: &RepositoryRoot) -> Self {
+        Self::local_read(
+            repository_root,
+            "local.inside-work-tree",
+            &["rev-parse", "--is-inside-work-tree"],
+        )
+    }
+
+    pub(crate) fn local_absolute_git_dir(repository_root: &RepositoryRoot) -> Self {
+        Self::local_read(
+            repository_root,
+            "local.git-dir",
+            &["rev-parse", "--absolute-git-dir"],
+        )
+    }
+
+    pub(crate) fn local_git_common_dir(repository_root: &RepositoryRoot) -> Self {
+        Self::local_read(
+            repository_root,
+            "local.git-common-dir",
+            &["rev-parse", "--git-common-dir"],
+        )
+    }
+
+    pub(crate) fn local_symbolic_head(repository_root: &RepositoryRoot) -> Self {
+        Self::local_read(
+            repository_root,
+            "local.symbolic-head",
+            &["symbolic-ref", "-q", "HEAD"],
+        )
+    }
+
+    pub(crate) fn local_head_oid(repository_root: &RepositoryRoot) -> Self {
+        Self::local_read(
+            repository_root,
+            "local.head",
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+        )
+    }
+
+    pub(crate) fn local_ls_files_stage(repository_root: &RepositoryRoot) -> Self {
+        Self::local_read(
+            repository_root,
+            "local.ls-files",
+            &["ls-files", "--stage", "-z"],
+        )
+    }
+
+    pub(crate) fn local_ls_tree(
+        repository_root: &RepositoryRoot,
+        oid: &str,
+    ) -> Result<Self, GitError> {
+        validate_git_oid(oid)?;
+        Ok(Self::local_read(
+            repository_root,
+            "local.ls-tree",
+            &["ls-tree", "-r", "-z", "--full-tree", oid],
+        ))
+    }
+
+    pub(crate) fn local_commit_metadata(
+        repository_root: &RepositoryRoot,
+        oid: &str,
+    ) -> Result<Self, GitError> {
+        validate_git_oid(oid)?;
+        Ok(Self::local_read(
+            repository_root,
+            "local.commit-metadata",
+            &["show", "-s", "--no-patch", "--format=%H%x00%P%x00%T", oid],
+        ))
+    }
+
     pub(crate) fn prepare(&self, executable: &GitExecutable) -> Command {
         let mut command = Command::new(executable.as_path());
         command.args(&self.args);
         command.current_dir(self.repository_root.as_path());
         command.stdin(Stdio::null());
         apply_controlled_environment(&mut command);
+        apply_hidden_console(&mut command);
         command
     }
+}
+
+fn apply_hidden_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(HIDDEN_CONSOLE_CREATION_FLAGS);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+fn validate_git_oid(oid: &str) -> Result<(), GitError> {
+    let valid_length = oid.len() == 40 || oid.len() == 64;
+    if !valid_length || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(GitError::simple(GitErrorKind::CommandConfiguration(
+            "Git object id must be hexadecimal".to_owned(),
+        )));
+    }
+    Ok(())
 }
 
 fn apply_controlled_environment(command: &mut Command) {
@@ -154,6 +278,14 @@ mod tests {
                 None
             }
         })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_console_flags_forbid_new_console_windows() {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW};
+        assert_eq!(HIDDEN_CONSOLE_CREATION_FLAGS, CREATE_NO_WINDOW);
+        assert_eq!(HIDDEN_CONSOLE_CREATION_FLAGS & CREATE_NEW_CONSOLE, 0);
     }
 
     #[test]

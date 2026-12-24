@@ -4,11 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { LoadingState } from '../../components/LoadingState';
 import { useGitOperation } from '../../hooks/useGitOperation';
 import { queryKeys } from '../../hooks/queryKeys';
+import { useRepositoryStatus } from '../../hooks/useRepositoryStatus';
 import { useI18n } from '../../i18n';
-import {
-  startGitFileDiff,
-  startGitStatus,
-} from '../../services/ipc/changesService';
+import { startGitFileDiff } from '../../services/ipc/changesService';
 import {
   cancelOperationSilently,
   shouldRequestCancellation,
@@ -19,7 +17,6 @@ import type {
   ChangedFileDto,
   DiffScopeDto,
   GitFileDiffDto,
-  GitStatusDto,
   OperationIdDto,
   OperationStatusDto,
 } from '../../types/ipc';
@@ -30,26 +27,15 @@ import { ChangesFileList } from './ChangesFileList';
 import { ChangesToolbar } from './ChangesToolbar';
 import { DiffHeader } from './DiffHeader';
 import { DiffViewer } from './DiffViewer';
-import {
-  availableScopes,
-  defaultScope,
-  isOperationActive,
-} from './changesModel';
+import { availableScopes, defaultScope, isOperationActive } from './changesModel';
 import type { DiffViewMode } from './diffModel';
 import styles from './Changes.module.css';
 
-// `useGitOperation` reads operation state from IPC and events. These query
-// functions are never enabled; TanStack Query is used as the server-state
-// cache populated exclusively from successful operation results.
-const manualStatusQuery = () =>
-  Promise.reject(new Error('Status cache is populated by operations.'));
+// `useGitOperation` reads operation state from IPC and events. TanStack Query
+// is used as the server-state cache populated exclusively from successful
+// operation results.
 const manualDiffQuery = () =>
   Promise.reject(new Error('Diff cache is populated by operations.'));
-
-interface StatusRequest {
-  repositoryPath: string;
-  operationId: OperationIdDto;
-}
 
 interface DiffRequest {
   repositoryPath: string;
@@ -62,20 +48,18 @@ interface DiffRequest {
 export function ChangesPage() {
   const { t } = useI18n();
   const queryClient = useQueryClient();
-  const repositoryPath = useAppStore((state) => state.changesRepositoryPath);
-  const setChangesRepositoryPath = useAppStore(
-    (state) => state.setChangesRepositoryPath,
-  );
-
-  const [repositoryDraft, setRepositoryDraft] = useState(repositoryPath);
-  const [statusRequest, setStatusRequest] = useState<StatusRequest | null>(
-    null,
-  );
-  const [statusRefreshNonce, setStatusRefreshNonce] = useState(0);
-  const [statusStarting, setStatusStarting] = useState(false);
-  const [statusStartError, setStatusStartError] = useState<AppError | null>(
-    null,
-  );
+  const repositoryPath = useAppStore((state) => state.activeRepositoryPath);
+  const {
+    files,
+    hasData,
+    error: statusError,
+    loading: statusLoading,
+    operationState: statusOperationState,
+    operationPresent: statusOperationPresent,
+    cancelling: statusOperationCancelling,
+    cancel: cancelStatusOperation,
+    refresh: refreshStatus,
+  } = useRepositoryStatus(repositoryPath);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [selectedScope, setSelectedScope] = useState<DiffScopeDto | null>(
     null,
@@ -84,32 +68,10 @@ export function ChangesPage() {
   const [diffRetryNonce, setDiffRetryNonce] = useState(0);
   const [diffStartError, setDiffStartError] = useState<AppError | null>(null);
   const [diffMode, setDiffMode] = useState<DiffViewMode>('unified');
-
-  const statusSeqRef = useRef(0);
   const diffSeqRef = useRef(0);
-  // Operation state is tracked by operationId, independent of whether the
-  // current request still matches. Layout-effect updates run before passive
-  // cleanup, so a request replacement must not erase the state of the
-  // operation whose cleanup is about to run.
-  const statusOperationStatesRef = useRef<
-    Map<OperationIdDto, OperationStatusDto>
-  >(new Map());
   const diffOperationStatesRef = useRef<
     Map<OperationIdDto, OperationStatusDto>
   >(new Map());
-
-  const statusQuery = useQuery<GitStatusDto>({
-    queryKey: queryKeys.changesStatus(repositoryPath),
-    queryFn: manualStatusQuery,
-    enabled: false,
-    staleTime: Infinity,
-    gcTime: 5 * 60 * 1000,
-  });
-  const files = useMemo(
-    () => (repositoryPath ? statusQuery.data?.files ?? [] : []),
-    [repositoryPath, statusQuery.data],
-  );
-
   const selectedFile = useMemo(
     () => files.find((file) => file.path === selectedPath) ?? null,
     [files, selectedPath],
@@ -144,128 +106,6 @@ export function ChangesPage() {
     staleTime: Infinity,
     gcTime: 5 * 60 * 1000,
   });
-
-  const statusOperation = useGitOperation(
-    statusRequest?.operationId ?? null,
-  );
-  const statusRequestMatches =
-    statusRequest !== null &&
-    repositoryPath.length > 0 &&
-    statusRequest.repositoryPath === repositoryPath;
-  const statusOperationMatchesRequest =
-    statusRequest !== null &&
-    statusRequestMatches &&
-    statusOperation.operation?.operationId === statusRequest.operationId;
-  const statusOperationState = statusOperationMatchesRequest
-    ? statusOperation.operation?.state ?? null
-    : null;
-
-  const validStatusResult = useMemo<GitStatusDto | null>(() => {
-    if (
-      !statusRequest ||
-      !statusRequestMatches ||
-      statusOperation.operation?.operationId !==
-        statusRequest.operationId ||
-      statusOperation.operation.state !== 'succeeded'
-    ) {
-      return null;
-    }
-    return statusOperation.operation.status ?? null;
-  }, [statusOperation.operation, statusRequest, statusRequestMatches]);
-
-  useEffect(() => {
-    if (!repositoryPath || !validStatusResult) {
-      return;
-    }
-    queryClient.setQueryData(
-      queryKeys.changesStatus(repositoryPath),
-      validStatusResult,
-    );
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.changesDiffRoot(repositoryPath),
-    });
-  }, [queryClient, repositoryPath, validStatusResult]);
-
-  const statusOperationError = statusRequestMatches
-    ? statusOperation.error
-    : null;
-  const statusError = statusStartError ?? statusOperationError ?? null;
-  const statusOperationIsActive = isOperationActive(statusOperationState);
-  const statusLoading =
-    repositoryPath.length > 0 &&
-    !statusError &&
-    (statusStarting ||
-      !statusRequestMatches ||
-      statusOperation.isLoading ||
-      statusOperationIsActive);
-
-  useLayoutEffect(() => {
-    const operation = statusOperation.operation;
-    if (operation) {
-      statusOperationStatesRef.current.set(
-        operation.operationId,
-        operation.state,
-      );
-    }
-  }, [statusOperation.operation]);
-
-  useEffect(() => {
-    if (!repositoryPath) {
-      return;
-    }
-    const operationStates = statusOperationStatesRef.current;
-    const sequence = ++statusSeqRef.current;
-    let active = true;
-    let operationId: OperationIdDto | null = null;
-
-    const start = async () => {
-      if (!active || sequence !== statusSeqRef.current) {
-        return;
-      }
-      try {
-        const started = await startGitStatus(repositoryPath);
-        if (!active || sequence !== statusSeqRef.current) {
-          void cancelOperationSilently(started.operationId);
-          return;
-        }
-        operationId = started.operationId;
-        setStatusRequest({
-          repositoryPath,
-          operationId,
-        });
-        setStatusStartError(null);
-      } catch (error: unknown) {
-        if (!active || sequence !== statusSeqRef.current) {
-          return;
-        }
-        setStatusStartError(normalizeAppError(error));
-      } finally {
-        if (active && sequence === statusSeqRef.current) {
-          setStatusStarting(false);
-        }
-      }
-    };
-
-    // Defer the start by one microtask so React StrictMode's throw-away
-    // mount effect is cancelled before any IPC request is sent.
-    void Promise.resolve().then(() => {
-      if (active && sequence === statusSeqRef.current) {
-        void start();
-      }
-    });
-
-    return () => {
-      active = false;
-      statusSeqRef.current += 1;
-      if (operationId) {
-        const state = operationStates.get(operationId);
-        operationStates.delete(operationId);
-        if (shouldRequestCancellation(state)) {
-          void cancelOperationSilently(operationId);
-        }
-      }
-    };
-  }, [repositoryPath, statusRefreshNonce]);
 
   const selectedFilePath = selectedFile?.path ?? null;
   const selectedOldPath = selectedFile?.originalPath ?? null;
@@ -423,40 +263,11 @@ export function ChangesPage() {
     if (!repositoryPath) {
       return;
     }
-    setStatusRequest(null);
-    setStatusStarting(true);
-    setStatusStartError(null);
     setDiffStartError(null);
     setDiffRequest(null);
     setDiffRetryNonce((value) => value + 1);
-    setStatusRefreshNonce((value) => value + 1);
-  }, [repositoryPath]);
-
-  const handleLoadRepository = useCallback(() => {
-    const nextPath = repositoryDraft.trim();
-    if (!nextPath) {
-      return;
-    }
-    if (nextPath === repositoryPath) {
-      handleRefresh();
-      return;
-    }
-    queryClient.removeQueries({ queryKey: queryKeys.changes });
-    setSelectedPath(null);
-    setSelectedScope(null);
-    setDiffRequest(null);
-    setDiffStartError(null);
-    setStatusRequest(null);
-    setStatusStartError(null);
-    setStatusStarting(true);
-    setChangesRepositoryPath(nextPath);
-  }, [
-    handleRefresh,
-    queryClient,
-    repositoryDraft,
-    repositoryPath,
-    setChangesRepositoryPath,
-  ]);
+    refreshStatus();
+  }, [refreshStatus, repositoryPath]);
 
   const handleSelectFile = useCallback((file: ChangedFileDto) => {
     setSelectedPath(file.path);
@@ -480,7 +291,7 @@ export function ChangesPage() {
   }, []);
 
   const statusOperationLabel = t(
-    statusQuery.data && statusRequestMatches
+    files.length > 0
       ? 'changes.operationRefreshingStatus'
       : 'changes.operationLoadingStatus',
   );
@@ -496,14 +307,12 @@ export function ChangesPage() {
     active: statusIndicatorActive,
     label: statusOperationLabel,
     state: statusOperationState,
-    cancelling:
-      statusRequestMatches && statusOperation.isCancelling,
-    onCancel:
-      statusRequestMatches && statusOperation.operation
-        ? () => {
-            void statusOperation.cancel();
-          }
-        : undefined,
+    cancelling: statusOperationCancelling,
+    onCancel: statusOperationPresent
+      ? () => {
+          void cancelStatusOperation();
+        }
+      : undefined,
   };
   const diffOperationProps = {
     active: diffIndicatorActive,
@@ -536,10 +345,10 @@ export function ChangesPage() {
         />
       );
     }
-    if (statusLoading && !statusQuery.data) {
+    if (statusLoading && !hasData) {
       return <LoadingState label={t('changes.loadingStatus')} />;
     }
-    if (statusQuery.data && files.length === 0) {
+    if (hasData && files.length === 0) {
       return (
         <ChangesEmptyState
           title={t('changes.emptyTitle')}
@@ -615,9 +424,6 @@ export function ChangesPage() {
     <div className={styles.changesPage}>
       <ChangesToolbar
         repositoryPath={repositoryPath}
-        repositoryDraft={repositoryDraft}
-        onRepositoryDraftChange={setRepositoryDraft}
-        onLoadRepository={handleLoadRepository}
         onRefresh={handleRefresh}
         diffMode={diffMode}
         onDiffModeChange={setDiffMode}

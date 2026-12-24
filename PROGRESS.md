@@ -1,6 +1,6 @@
 # ezgitgui — Progress
 
-> Примечание: разделы ниже по этапам являются историческими снимками на момент выполнения соответствующего этапа (включая старые счётчики тестов и временные статусы). Актуальное состояние и последние проверки — в последнем разделе Stage 4.10 и в `PROJECT_CONTEXT.md`; исторические счётчики не переписывались.
+> Примечание: разделы ниже по этапам являются историческими снимками на момент выполнения соответствующего этапа (включая старые счётчики тестов и временные статусы). Актуальное состояние и последние проверки — в последнем разделе `Stage 5.2.7 — Manual Recovery Resolution` ниже и в `PROJECT_CONTEXT.md`; исторические счётчики не переписывались.
 
 ## Stage 0 — Architecture Reconciliation — Completed (Stage 0–1 scope)
 
@@ -749,7 +749,7 @@ Stage 4.7 — Git Changes Frontend Performance Optimization (разрешённ�
 - **Domain/Application recovery contracts:** независимые `OperationOutcome`, `ProcessState`, `RecoveryPhase`, `RecoveryState`, `AcknowledgementState`, `RepositoryAdmissionState` (`Open/BlockedByUnconfirmed/Recovering/Starting/UncertainAdmission/Closing`), `ProcessConfirmation` (private fields; `from_trusted_observation` — validated `pub(crate)` constructor; текущие production call sites — `JobProcess::confirm_and_terminate`/`recover_named_job`; существуют test-only constructors; доверие обеспечивается границей crate/module, проверками и валидацией Database Actor, это не cryptographic attestation и не абсолютная compile-time sealed producer guarantee; DB validation, blocking diagnostics), `CleanupDiagnostic` с централизованной blocking-классификацией, `LocalRecoveryVerification`, `RemoteRecoveryVerification`, `RecoveryRequirement`, `RecoveryResolution`, `RecoveryClassification`, `RecoveryService` (совместимый `RecoveryCoordinator` — только alias).
 - **H1 Process hardening:** `application/git_process.rs` — `GitExecutable` (absolute regular non-symlink `.exe`, rejects `.cmd`/`.bat`/dirs/missing), `GitProcessSpec` (private fields; validated `Vec<OsString>` args с NUL rejection; typed `GitExecutionProfile`; stdin limit; controlled environment allowlist built internally), `GitExecutionProfile` 10s/60s/120s; `ProcessLaunchConfig` удалён. Read-only `GitCommand` сохраняет собственный typed command builder. `JobProcess`/`WindowsJobProcessLauncher`/`job_process` module privatized; `DurableLauncher` — intended application boundary для будущих production Git operations, `launch_prepared` имеет `pub(crate)` visibility; фактически production launch/admission call sites пока отсутствуют (только тесты); оба пути используют централизованные `SAFE_PARENT_ENV_KEYS`/`REQUIRED_GIT_ENV` и `env_clear`/explicit env block.
 - **H2 Process confirmation hardening:** `ProcessConfirmation` fields state/job_name/PID/creation/session/ActiveProcesses/method/observed_at/cleanup diagnostics; DB validates job_name/PID/creation/session/ActiveProcesses==0/no blocking diagnostics/immutability/no replacement. Reader result wait ограничен через `recv_timeout`; последующий `JoinHandle::join()` после получения результата не имеет собственного timeout; `stdin_writer.join()` также не ограничен отдельным timeout; cleanup diagnostics сохраняются при раннем cleanup. `recover_named_job` is bounded, checks PID creation/session even when Job NotFound/PID reused/session mismatch/process alive (ветка `SessionMismatch` реализована), refuses `TerminateProcess` outside Job (only `TerminateJobObject`), and startup inspection passes allow-termination=false so orphan jobs are never killed automatically; current startup policy — bounded inspection, confirmation only при наличии достаточных доказательств, иначе блокировка; `ProcessIdToSessionId` checks session.
-- **H3/H4 Durable launch/recovery hardening:** prepare/launch split; `DurableLauncher::launch_prepared` имеет `pub(crate)` visibility и не защищён private visibility; `RecoveryService::begin_durable_launch` — intended admission path, который резервирует admission под mutex, ждёт DB prepare ACK и затем вызывает `launch_prepared`; production IPC/write/remote команды к нему пока не подключены (Stage 5.2 не начат), runtime не принуждает к вызову `begin_durable_launch` перед каждым производственным запуском. Lost ACK/timeout → `UncertainAdmission` fail-closed; stale reservation/closing protection; no mutex held across DB await; `DurableJob::complete` requires terminal outcome, actual confirmed process termination, matching trusted `ProcessConfirmation`, terminal classification, required local/remote evidence, and atomic DB verify/resolve; launch failure never resolves; journal errors preserve durable unresolved state/block; local terminal state is not durable resolution.
+- **H3/H4 Durable launch/recovery hardening:** prepare/launch split; `DurableLauncher::launch_prepared` имеет `pub(crate)` visibility и не защищён private visibility; `RecoveryService::begin_durable_launch` — intended admission path, который резервирует admission под mutex, ждёт DB prepare ACK и затем вызывает `launch_prepared`; production IPC/write/remote команды к нему на момент Stage 5.1 ещё не были подключены (исторический статус; актуальный Stage 5.2 — ниже), runtime не принуждает к вызову `begin_durable_launch` перед каждым производственным запуском. Lost ACK/timeout → `UncertainAdmission` fail-closed; stale reservation/closing protection; no mutex held across DB await; `DurableJob::complete` requires terminal outcome, actual confirmed process termination, matching trusted `ProcessConfirmation`, terminal classification, required local/remote evidence, and atomic DB verify/resolve; launch failure never resolves; journal errors preserve durable unresolved state/block; local terminal state is not durable resolution.
 - **H5 Startup/recovery service:** startup order Guard (lib.rs) → DB open → journal load fail-closed → blocks restored in `RecoveryService` → bounded local inspection (≤16 entries, 500ms/entry, 2s total) → persist trusted confirmations only → reload → Tauri UI; no GCM/network/browser/replay; no automatic orphan Job kill; shutdown calls `begin_closing()` before operations/DB shutdown; Stage 5.2 queue/fairness not implemented. `RecoveryService` projection синхронизируется с journal при startup/refresh/после операций; `begin_durable_launch` и admission API не подключены к IPC.
 - **Windows Job Object launcher:** unique named Job (`EasyGitJob-` + 256-bit), `KILL_ON_JOB_CLOSE`, breakaway запрещён, handle inheritance ограничен pipe handles через `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, suspended creation, atomic `PROC_THREAD_ATTRIBUTE_JOB_LIST` fallback `AssignProcessToJobObject` before resume, `ResumeThread` only explicitly; process wait/cleanup в production использует `WaitForSingleObject`; ADR-006 `ProcessTree`/`TerminationHandle` остаются Proposed/Open и не реализованы; bounded stdout/stderr/stdin; timeout/cancellation; `ActiveProcesses==0`; cleanup diagnostics blocking/non-blocking.
 - **Execution profiles:** `GitExecutionProfile::{ReadOnly, LocalWrite, RemoteWrite}` 10s/60s/120s; read-only Stage 4 runner/limits/flags unchanged (shared env constants centralized).
@@ -806,7 +806,7 @@ Stage 4.7 — Git Changes Frontend Performance Optimization (разрешённ�
 **5. Owner decisions still OPEN / constraints:**
 - Автоматическое завершение orphan Job при startup — **OPEN**; текущая startup policy: bounded inspection, confirmation только при наличии достаточных доказательств, иначе блокировка/Unknown; автоматического kill нет. Текущее безопасное поведение не является утверждённым владельцем постоянным продуктовым решением.
 - Manual resolution для ambiguous Push/Pull/AliveOutsideJob обязательна; manual resolution и future recovery UI не реализованы.
-- Stage 5.2 не начат; Stage 5.1 H1–H5 — infrastructure hardening, не Git write/remote feature completion. Конкретные Stage/Unstage/Discard/Commit/Fetch/Push/Pull команды, recovery UI, remote verification/GCM/browser integration и `OperationRegistry` runtime states (`Queued`/`Unconfirmed`) не реализованы.
+- Исторический срез Stage 5.1: на момент того этапа Stage 5.2 ещё не был начат; актуальный статус Stage 5.2 — в разделе Stage 5.2 ниже. На момент Stage 5.1 конкретные Stage/Unstage/Discard/Commit/Fetch/Push/Pull команды, recovery UI, remote verification/GCM/browser integration и `OperationRegistry` runtime states (`Queued`/`Unconfirmed`) ещё не были реализованы (актуальный Stage 5.2 — ниже).
 - `TransactionBehavior` остаётся Open как архитектурная политика (текущий код recovery-транзакций использует Immediate как факт реализации, не как Accepted-решение).
 - Прочие Open: First-run marker/state machine, recovery UI/процедуры замены каталогов/quarantine, backup retention/fresh-DB policy, DB Actor timeout values (кроме подтверждённых), точные поля/индексы схемы и `path_key`; native Windows error dialog; release decisions (package manager, identifier, data path/DB name, license, min OS/toolchain versions, signing/updater/WebView2 policy); Git executable discovery trusts parent environment/installed Git и не является isolation boundary; custom executable setting отсутствует.
 
@@ -814,3 +814,213 @@ Stage 4.7 — Git Changes Frontend Performance Optimization (разрешённ�
 - Текущие typed metadata не предназначены для хранения credentials/secrets; `RecoveryResolution.evidence_json` и `RemoteRecoveryVerification.evidence_json` допускают произвольный JSON object. Schema-level secret filtering для произвольного evidence JSON не реализован и не подтверждён. Будущие Stage 5.2+ evidence producers обязаны использовать sanitized, минимальные и структурированные данные; нельзя помещать credentials, URL userinfo, stderr, file contents и секреты в journal.
 - Legacy v2 metadata (`legacy_resolved_at`, `legacy_recovery_classification`) сохраняется внутри `recovery_requirements_json`, но отдельные typed-поля истории через текущий `RecoveryJournalEntry` не предоставляются; это не полноценная typed runtime-модель истории.
 - `0002_recovery_journal.sql` не редактировался в этом hardening-pass; независимая проверка checksum через git history ограничена, поскольку baseline Stage 5.1 не закоммичен.
+
+### Stage 5.2 — Local Git Write Operations — Completed (partial scope: Discard deferred)
+
+**Статус:** завершены подэтапы 5.2.0 Contracts & Domain, 5.2.1 Repository Identity/Admission/Recovery Integration, 5.2.2 Stage/Unstage, 5.2.4 Commit, 5.2.5 IPC protocol v2 & Frontend, 5.2.6 Final Recovery & Security Verification в автоматизированном объёме. **5.2.3 Discard намеренно НЕ реализован** (deferred; нет command/UI/placeholder). `IPC_PROTOCOL_VERSION = 2`. Additive migration v4 не создавалась (v3 достаточно).
+
+#### Реализовано
+
+- **5.2.0 Contracts/Domain:** `domain/local_write.rs`: `LocalWriteKind`, strict `LocalWriteEvidence` schema v1 (`#[serde(deny_unknown_fields)]`), `PathVerificationEvidence`, `CommitVerificationEvidence`, `LocalWriteConfirmationRef`, `LocalWriteOutcome`, path state/outcome enums; validators `validate_local_write_resolution`/`validate_local_write_unconfirmed`; typed per-operation evidence/path/postcondition constraints. `application/local_write.rs`: `LocalWriteGitPort`, `ResolvedRepository`, `RepositorySnapshot`, snapshot/index/HEAD/tree hashing, per-operation preflight/verification, typed `LocalWriteError`, typed result. Limits: ≤256 paths, ≤16 KiB total path chars, Commit message ≤64 KiB/no NUL, snapshot stdout ≤16 MiB, bounded worktree read chunks. `RecoveryPayload.worktree_key` added as serde-default JSON field (no schema migration).
+- **5.2.1 Identity/admission/recovery:** infrastructure `git/local_write.rs` (`CliLocalWriteAdapter`) resolves canonical worktree top-level, absolute git dir and canonical common dir via controlled read-only `GitCommand`/`GitRunner`; coordination key is SHA-256 of canonical common dir, worktree key SHA-256 of canonical worktree root; raw absolute paths are not written to journal. `RecoveryService` extended with `reserve_for_preflight`, `verify_durable_open` (durable unresolved load outside mutex after reservation), `mark_prepare_started`, `abort_pre_journal` only before any DB command, `launch_reserved`, completion timeout/uncertain handling; existing repository-scoped admission maps preserved. Linked worktrees of one common dir conflict; independent repositories proceed; global `OperationRegistry` limit 4 preserved. `DurableJob` gains process-wait result handling and `block_without_confirmation` (never resolves). DB Actor invokes strict local-write validator inside atomic `Immediate` resolution transaction. Shutdown: registry timeout 15s; if write operations remain unconfirmed after shutdown bound, lifecycle logs critical, exits 1, and skips Database Actor graceful shutdown; DB/WAL/SHM are not modified/deleted by that path.
+- **5.2.2 Stage/Unstage:** Stage `git add -A -- <paths>` via `GitProcessSpec` LocalWrite profile (literal pathspec, no force/ignored/Stage All/directories); explicit untracked regular files supported; symlink/reparse/junction/non-regular/submodule/unmerged rejected; clean filters accepted because verification compares actual Git index/status/worktree outputs, not raw-byte blob assumptions. Unstage one path-limited index-only `git restore --staged --source=HEAD -- <paths>` command; unborn HEAD rejected (`UNBORN_HEAD_UNSTAGE_UNSUPPORTED`); worktree unchanged; staged new/modified/deleted/rename pair supported after integration tests. Postconditions check index, HEAD, selected worktree digests, unselected index entries, locks/unexpected mutations. Exact-partition `PartiallySucceeded` accepted only with typed evidence and DB validation.
+- **5.2.3 Discard:** **NOT IMPLEMENTED**. No production command, no `git restore --worktree`, no frontend action, no placeholder. Reason: TOCTOU overwrite window between last path/snapshot check and Git worktree write cannot be eliminated by post-verification. Requires separate security design and explicit owner risk acceptance. Stage All also absent.
+- **5.2.4 Commit:** staged-only `git commit -F -` with message via stdin; hooks enabled, no `--no-verify`; signing via existing Git config, no forced flags; LocalWrite 60s timeout. Verification uses actual new HEAD, commit metadata (exact parent set: old HEAD or empty for root), commit tree entries vs baseline logical staged index, unchanged HEAD ref and logical index, absence of lock artifacts/unexpected mutation. Post-commit nonzero with exact commit → `Succeeded` + hook warning; failing pre-commit without mutation → `Failed` resolved only with evidence; pre-commit hook mutating index/tree → `Unconfirmed`/blocked; Commit `PartiallySucceeded` never auto-resolved. Cancel/timeout after exact commit yields `Succeeded`; no automatic retry; lost DB ACK/timeout leaves admission uncertain/blocked and never creates a second commit. Root commit supported.
+- **5.2.5 IPC/frontend:** `IPC_PROTOCOL_VERSION` 1→2. Commands `git_preflight_write`, `git_get_repository_state`, `git_start_stage`, `git_start_unstage`, `git_start_commit`; DTOs strict camelCase/deny_unknown_fields; `GetOperationResponse.writeResult` required nullable; ts-rs bindings regenerated and contract test passes. OperationRegistry supports write operation results/cancel/admission/status; global 4-limit remains. Frontend: file checkboxes, Stage selected/Unstage selected, Commit form with 64 KiB byte counter, explicit confirmation checkbox, operation progress/cancel/result, blocked/recovery-required banner; i18n EN/RU; no Stage All/Discard; no Git logic in React; no success shown for uncertain state.
+- **5.2.6 verification:** typed evidence tests, strict DB validation, GPU-independent recovery logic, real Git integration tests (temporary repositories only), real Job Object process launch/wait/confirmation on Windows. Test coverage includes Stage/Unstage/Commit round trip, untracked explicit stage, staged rename pair, root commit, post-commit nonzero success, failing pre-commit failure/resolution, hook index mutation Unconfirmed/block, stale snapshot, unborn Unstage rejection, lock artifact block/preservation, cancellation before launch and reservation release, durable unresolved entry blocking, competing reservation, linked worktree common-dir exclusion, independent repository parallelism, unknown evidence field rejection, Commit partial rejection.
+
+#### Проверки (фактические результаты)
+
+- `cargo fmt --all -- --check` — **passed**.
+- `cargo check --all-targets --features test-support` — **passed**.
+- `cargo test --features test-support` — **passed: 325 unit + 19 integration** (10 `git_changes` + 2 `git_infrastructure` + 2 `git_operations` + 5 `single_instance`) + 0 doc-tests; 0 failed.
+- `cargo clippy --all-targets --all-features -- -D warnings` — **passed**.
+- `cargo clippy --all-targets -- -D warnings` (default feature set) — **passed**.
+- `cargo check --all-targets` (without `test-support`) — **passed**.
+- `npm run typecheck` — **passed**.
+- `npm run lint` — **passed**.
+- `npm test -- --run` — **passed: 17 test files / 121 tests**, 0 failed.
+- `npm run build` — **passed** (Vite production bundle, dist generated).
+- `npm run tauri build` / release runtime smoke — **NOT RUN** in Stage 5.2 campaign; release packaging/real Tauri runtime not re-verified here.
+
+#### UNVERIFIED / NOT RUN runtime scenarios
+
+- real crash/restart Job recovery and startup with unresolved recovery journal in a real Tauri app;
+- `KILL_ON_JOB_CLOSE` abnormal-exit behavior, power loss, kernel crash;
+- minimal supported Windows version and fallback `AssignProcessToJobObject` failure path;
+- real GPG/SSH signing agents, Git hooks interacting with real user configuration, GCM/browser auth runtime;
+- real Windows reparse/junction/ACL permission matrices beyond automated temp-repo tests;
+- release installer/MSI/NSIS build and smoke in this campaign.
+
+#### Known limitations / Open decisions
+
+- Discard deferred pending separate security design + explicit owner approval (residual TOCTOU overwrite risk).
+- Hooks remain trusted user code; arbitrary hook side effects outside observed HEAD/index/selected worktree snapshot, and escaped/breakaway child processes, cannot be exhaustively detected.
+- `evidence_json` strict typed validation applies to Stage/Unstage/Commit; generic/legacy kinds keep JSON-object validation only. No schema-level secret filtering beyond typed minimal fields.
+- Automatic orphan Job termination at startup remains **OPEN** (current no-auto-kill policy unchanged).
+- `TransactionBehavior::Immediate` remains implementation fact, not an Accepted architectural policy; manual recovery for ambiguous Push/Pull/AliveOutsideJob and recovery UI remain unimplemented.
+
+### Stage 5.2 follow-up — UI Navigation & Git Process Window Fix — Completed
+
+- **Причина окон Git:** production read-only `GitRunner` запускал `GitCommand` через `std::process::Command::spawn` без Windows `CREATE_NO_WINDOW`. В GUI-процессе Tauri каждый console-subsystem Git process мог создавать видимое временное окно. Stage/Unstage/Commit preflight выполняет несколько read-only Git-команд (`rev-parse`, `status`, `ls-files`, `ls-tree`, metadata/HEAD), поэтому окна появлялись множественно. Job Object write path уже передавал `CREATE_NO_WINDOW`; launch architecture не менялась.
+- **Windows launch config:** `GitCommand::prepare` применяет `creation_flags(CREATE_NO_WINDOW)` на Windows; stdio pipes/null/stdin остались без изменений, stderr/диагностика не скрывались. `job_process.rs` вынес `JOB_CREATE_FLAGS = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT` и использует его в существующем `CreateProcessW`; `CREATE_NEW_CONSOLE` нигде не используется. Добавлены Windows-specific tests на константы launch flags. DurableLauncher/Job Object/ProcessConfirmation/Recovery invariants не изменялись.
+- **UI architecture:** `AppShell` получил постоянную верхнюю область `RepositoryContextBar` с полем пути и кнопкой Open вне вкладок; ввод валидируется через backend `getRepositoryState`, ошибка локализуется без утечки пути/деталей, предыдущий активный repository сохраняется при ошибке. Единый common state — `activeRepositoryPath` в Zustand store; все вкладки используют его, смена пути очищает кэш старого repository и перезапускает status/diff. Input/панель не размонтируются при переключении вкладок; страницы имеют `key={activeRepositoryPath}` для сброса локального transient UI.
+- **Navigation:** добавлена вкладка **Git Operations / Git-операции** (`AppSection = operations`, EN/RU `nav.operations`), StatusBar/AppShell title обновлены. `WriteActionsPanel` и тест перенесены в `src/features/operations/`; на вкладке Git Operations есть shared status hook `useRepositoryStatus`, список файлов с checkboxes, Stage selected/Unstage selected, Commit form (message validation, 64 KiB byte counter, confirmation checkbox), progress/cancel/result/recovery banner, errors. Changes сохраняет только review/diff UI и больше не дублирует write controls. Stage All и Discard отсутствуют.
+- **Frontend tests:** добавлены проверки постоянного top repository field и сохранения active repository между Changes/Git Operations/App Info; backend-validated смена repository context; ошибка invalid path сохраняет прежний active path; Git Operations содержит Stage/Unstage/Commit и не содержит Stage All/Discard; Changes не дублирует write controls; EN/RU локализация.
+- **Проверки:** `cargo fmt --all -- --check` — passed; `cargo check --all-targets --features test-support` — passed; `cargo check --all-targets` — passed; `cargo clippy --all-targets --all-features -- -D warnings` — passed; `cargo clippy --all-targets -- -D warnings` — passed; `cargo test --features test-support` — passed: **327 unit + 19 integration** (0 failed); `npm run typecheck` — passed; `npm run lint` — passed; `npm test -- --run` — passed: **19 files / 127 tests**; `npm run build` — passed.
+- **Backend behavior:** Stage/Unstage/Commit verification, admission, recovery evidence, IPC DTO/commands, `IPC_PROTOCOL_VERSION=2`, SQLite schema и `single_instance.rs` не изменялись. Discard не реализован. Commit/push не выполнялись.
+- **UNVERIFIED:** реальная визуальная GUI-проверка на Windows desktop и гашение окон реальными hooks/GPG/SSH agents; `npm run tauri build`/release smoke не перезапускались. `CREATE_NO_WINDOW` на верхнеуровневом Git-процессе не позволяет приложению принудительно управлять флагами процессов, которые hooks или сторонние инструменты запускают самостоятельно (например, hook, намеренно создающий новую консоль); это остаётся ограничением текущей Windows process architecture.
+
+### Stage 5.2 follow-up — Recovery Admission Reconciliation, Select All & Navigation Order — Completed (backend reconciliation + UI; existing genuine journal entry remains blocked)
+
+**Статус:** backend reconciliation/reservation fixes и UI-only улучшения реализованы и проверены. Существующая реальная unresolved-запись recovery journal в локальных данных приложения остаётся заблокированной по H4 (`launch_failure_never_resolves`) — это корректное поведение, а не дефект проекции; автоматически не снималась и не изменялась.
+
+#### Диагностика `BlockedByUnconfirmed`
+
+- Фактическая копия journal из локальных данных приложения показала существующую запись `kind=stage`, `phase=outcome_recorded`, `process_state=not_created`, `process_confirmation=Some`, `outcome=failed`, `recovery_state=blocked`, требование `launch_failure_verification_required`, один payload path и job `EasyGitJob-...`. В логах: `git_start_stage`, затем `WRITE_OUTCOME_UNCONFIRMED`, при следующем startup `unresolved_entries=1`, `inspected=0`. Это подлинный unresolved launch failure: H4 запрещает автоматический resolve, evidence отсутствует, manual recovery UI не реализован. Запись нельзя удалять/подменять; она остаётся blocked до отдельного доказанного/manual решения.
+- Независимо от существующей записи найдены и исправлены backend-дефекты жизненного цикла admission projection/reservation:
+  - `RecoveryState::refresh_projection` не согласовывал `BlockedByUnconfirmed`/`UncertainAdmission`/`Recovering` с авторитетным пустым durable journal, поэтому устаревшая in-memory проекция могла оставаться blocked до перезапуска;
+  - `RecoveryService::launch_reserved` оставлял `Starting` reservation при ошибке `launcher.prepare_request` до отправки journal prepare;
+  - новая write-операция не сверяла stale blocked/uncertain projection с durable journal перед reservation.
+- UI-баннер Recovery также показывал сырое `admissionState` значение (`state: blockedByUnconfirmed`), что маскировало реальную причину и нарушало локализацию.
+
+#### Backend fixes and invariants preserved
+
+- `refresh_projection` теперь: `BlockedByUnconfirmed`/`Recovering`/`UncertainAdmission` → `Open` только если авторитетный durable journal не содержит unresolved entries для repository; при наличии pending entries состояние становится `BlockedByUnconfirmed`; live `Starting` reservation сохраняется только при пустом unresolved set и иначе становится blocked; `Closing` сохраняется. Await DB выполняется вне admission mutex.
+- Добавлены `reconcile_before_new_operation` (refresh только для blocked/uncertain projection перед reservation в `LocalWriteService::execute`) и `abort_before_journal_prepare` (безопасное освобождение reservation только при ошибке подготовки запроса до journal prepare; `abort_pre_journal` после `mark_prepare_started` по-прежнему отклоняется). Auto replay/retry, auto-resolve ambiguous states, fake `ProcessConfirmation`, auto orphan kill и ослабление SQL/H1–H5 invariants не добавлялись. Discard/Stage All/Unstage All отсутствуют.
+- Единая production-цепочка сохранена: `OperationRegistry → RecoveryService admission → durable journal → DurableLauncher/Job Object → ProcessConfirmation → postcondition verification → atomic Database Actor resolution`.
+- Добавлены regression tests: stale blocked/uncertain projection очищается только из авторитетного journal и остаётся blocked при pending; pre-journal request failure освобождает reservation только до journal command; real-Git integration tests для lost resolution ACK (reconciliation, следующий write без replay), lost prepare ACK (blocked, restart, независимый repository), failed operation с подтверждённым завершением и последующим write, успешный write освобождает admission.
+
+#### UI changes
+
+- **Select All — только UI selection:** checkbox в Git Operations header; `operationsModel.ts` централизует `isStageableFile`, `isUnstageableFile`, `isSelectableForWrite`, `isStagedForCommit`, `expandedUnstagePaths`, `admissionMessageKey`. Select All поддерживает checked/partial/indeterminate, пересчитывается при изменении списка файлов, выбирает только operation-eligible пути (unmerged/typeChanged и неподдерживаемые отклоняются), не запускает preflight/Git writes; строки невыбираемых файлов disabled.
+- **Порядок вкладок:** Changes → Git Operations → Settings → About (EN/RU одинаково; EN `nav.appInfo` = `About`, RU = `О приложении`).
+- **Recovery localization:** все `AdmissionStateDto` значения отображаются локализованными сообщениями без raw enum/debug names; exact EN `"Writes to this repository are temporarily blocked. Recovery verification is required."`; exact RU `"Запись в этом репозитории временно заблокирована. Требуется проверка состояния восстановления (Recovery)."`; write error mapping `REPOSITORY_RECOVERY_BLOCKED`/`REPOSITORY_ADMISSION_UNCERTAIN` также локализован. Ошибка/блокировка не запускает auto retry.
+
+#### Проверки (фактические результаты)
+
+- `cargo fmt --all -- --check` — **passed**.
+- `cargo check --all-targets --features test-support` — **passed**.
+- `cargo check --all-targets` — **passed**.
+- `cargo test --features test-support` — **passed: 333 unit + 19 integration** (10 `git_changes` + 2 `git_infrastructure` + 2 `git_operations` + 5 `single_instance`) + 0 doc-tests; 0 failed.
+- `cargo clippy --all-targets --all-features -- -D warnings` — **passed**.
+- `cargo clippy --all-targets -- -D warnings` — **passed**.
+- `npm run typecheck` — **passed**.
+- `npm run lint` — **passed**.
+- `npm test -- --run` — **passed: 20 test files / 136 tests**, 0 failed.
+- `npm run build` — **passed**.
+- Commit/push не выполнялись; `IPC_PROTOCOL_VERSION=2`, SQLite schema/migrations, `single_instance.rs` и Discard-статус не изменялись.
+
+#### UNVERIFIED / ограничения
+
+- Существующая реальная unresolved launch-failure запись в локальных данных не снята автоматически и остаётся `BlockedByUnconfirmed`; manual resolution/recovery UI по-прежнему не реализованы (отдельное Open-решение).
+- `npm run tauri build`/release smoke, реальная визуальная GUI-проверка, реальные Windows crash/restart Job recovery, `KILL_ON_JOB_CLOSE`, fallback Job assignment, real Tauri startup с unresolved journal, signing/GCM/browser/hooks runtime, power loss/kernel crash остаются `UNVERIFIED`.
+
+### Stage 5.2 follow-up — Recovery Startup Inspection & Select All Header — Completed (inspection/assessment + UI; existing unresolved entry remains blocked)
+
+**Статус:** устранена причина, по которой startup inspection не обрабатывал существующую unresolved launch-failure запись; добавлена явная fail-closed оценка launch-failure evidence, при этом запись не разрешается автоматически. Select All перенесён к заголовку `Changed files / Изменённые файлы`. Реальная старая запись остаётся `BlockedByUnconfirmed` по H4; её разрешение не заявляется.
+
+#### Диагностика startup `inspected=0`
+
+- Полный flow: `database::open` → `initialize_recovery` (`load_unresolved_recovery_entries` SQLite, `WHERE phase != 'resolved'`) → `RecoveryService::with_journal` → `run_startup_local_inspection` → reload unresolved → `refresh_entries` → `AppState`/`RecoveryService` → `git_get_repository_state` → `AdmissionStateDto` → localized `WriteActionsPanel` banner. Startup никогда не выполняет auto-resolve/auto-replay.
+- В `run_startup_local_inspection` был ранний фильтр `if phase == Resolved || process_confirmation.is_some() { continue; }`. Старая запись имеет `process_confirmation=Some` (trusted NotCreated), поэтому она пропускалась до любых counters (`inspected/confirmed/skipped/errors` все 0). Даже без этого фильтра старая запись `process_state=not_created` не имеет PID/creation/session и не могла попасть в PID/job inspection. Отдельной ветки для `launch_failure_verification_required` / `NotCreated` не существовало.
+- `ProcessConfirmation` старой записи создан доверенным process module (`job_process::JobProcessError::launch_failure_confirmation` через `ProcessConfirmation::from_trusted_observation`) со state `not_created`, method `no_process_created`, пустыми PID/creation/session/ActiveProcesses/cleanup diagnostics и `job_name=null`; DB принял его в phase `prepared`/`outcome_recorded`, после чего `record_terminal_outcome(Failed)` сохранил `process_state=not_created`, а `block_recovery_entry` записал `launch_failure_verification_required` и `recovery_state=blocked`. Это валидная по текущему контракту trusted-подтверждение отсутствия процесса, но не RecoveryResolution и не доказательство неизменности репозитория/результата для разрешения launch failure.
+- Старая запись не имеет `recovery_verification_json`, `LocalRecoveryVerification` и typed `LocalWriteEvidence`; baseline/payload содержат только snapshot hash/HEAD/ref/fingerprints, worktree key и paths. Локальный путь репозитория в journal не хранится. `launch_failure_never_resolves` запрещает автоматическое разрешение. Запись в пользовательских данных не изменялась/не удалялась; manual recovery UI отсутствует.
+
+#### Исправление Recovery startup inspection
+
+- `run_startup_local_inspection` теперь явно распознаёт launch-failure assessment candidates (`launch_failure_verification_required`, phase `outcome_recorded`, process_state `not_created`, outcome `failed`/`unconfirmed`) и проверяет существующие evidence: `recovery_state=blocked`, наличие terminal outcome, `process_confirmed_at`, trusted `ProcessConfirmation`, его validation, `not_created`/`no_process_created`, отсутствие PID/creation/session и совпадение job_name (если job_name присутствует; `null` разрешён для legacy-записей).
+- Валидная но недостаточная для resolution запись учитывается (`considered/inspected++`, `launch_failures_blocked++`, `confirmed` не увеличивается, DB не пишется) и явно логируется как остающаяся blocked. Недостаточные/невалидные evidence (нет confirmation, неверный state/method/job_name, конфликт identity/phase) дают `failed++` и `launch_failures_blocked++`, остаются blocked (fail-closed). Неподходящие записи (unknown launch failure без process identity, уже подтверждённые non-launch записи, вне бюджета) теперь явно считаются в `skipped`, а не исчезают бесследно.
+- PID/job inspection ограничен допустимыми phase (`process_assigned`/`resume_authorized`/`outcome_recorded`), process_state (`suspended`/`running`/`terminate_requested`/`unknown`) и валидным process identity; тип операции не фильтруется (все local/remote kinds допускаются к локальной проверке). Бюджет ≤16 entries / 500ms per entry / 2s total сохранён; `recover_named_job` по-прежнему вызывается с `allow_job_termination=false`.
+- `StartupInspectionReport` расширен полем `launch_failures_blocked`; lifecycle log содержит `launch_failures_blocked`. `run_startup_local_inspection` не вызывает `verify_and_resolve_recovery_entry`, не меняет confirmation/resolution, не запускает Git и не освобождает admission.
+- Новые launch-failure confirmations из `job_process` теперь привязываются к `job_name` (`Some(job_name)`), что усиливает provenance; старые подтверждения с `job_name=null` остаются валидными по существующему контракту. `launch_failure_never_resolves`, no auto-resolve/replay/retry, no auto orphan kill, SQL triggers и DB validation не ослаблялись.
+
+#### Результат для старой unresolved-записи
+
+- Запись **остаётся blocked** (`BlockedByUnconfirmed`): текущие recovery-контракты не содержат достаточного resolution evidence, а H4 прямо запрещает auto-resolve launch failure. `outcome=failed` и `not_created` не используются как самостоятельное разрешение; новая startup-проверка лишь подтверждает наличие trusted NotCreated confirmation и недостаточность evidence для resolution.
+- Необходимый будущий recovery-дизайн (не реализован в этом Build): отдельная явная manual-resolution процедура с пользовательским подтверждением, которая (1) получает активный repository path и заново вычисляет repository/worktree keys, (2) снимает свежий bounded snapshot и доказывает совпадение с baseline snapshot hash/HEAD/index/worktree fingerprint (отсутствие мутаций), (3) формирует typed launch-failure evidence schema (operation kind, baseline hash, observed hash, unchanged path/index/worktree, trusted NotCreated confirmation ref с корректной обработкой job_name/optional PID, timestamp, explicit manual confirmation), (4) валидирует evidence в Database Actor внутри atomic resolution transaction и разрешает только `outcome_recorded`/`blocked`/`not_created`/`failed|unconfirmed` с неизменным репозиторием, (5) не меняет SQL trigger-инварианты и не вводит auto-resolve. До отдельного owner approval/manual UI запись должна оставаться blocked.
+
+#### Select All UI
+
+- Select All перенесён из `WriteActionsPanel` к заголовку `Changed files / Изменённые файлы` в `ChangesFileList` через `headerAction`; `OperationsPage` владеет checkbox/ref/indeterminate state, `ChangesFileList` рендерит его рядом с заголовком и count. CSS `panelHeader`/`panelHeaderMeta` допускают аккуратный flex-wrap на узких экранах.
+- Сохранены checked/indeterminate/unchecked, реакция на изменение списка, выбор только operation-eligible путей, disabled для unsupported/ineligible файлов; Select All остаётся UI-only и не вызывает preflight/Git writes. `WriteActionsPanel` больше не принимает `selectablePaths`/`onSelectionChange`; Stage/Unstage/Commit controls не изменены. Changes остаётся review/diff, Git Operations содержит write controls; Stage All/Unstage All/Discard отсутствуют.
+- Recovery banner по-прежнему показывает локализованные сообщения для каждого `AdmissionStateDto` (EN/RU, exact blocked text), без raw enum/debug names и без скрытия блокировки.
+
+#### Проверки (фактические результаты)
+
+- `cargo fmt --all -- --check` — **passed**.
+- `cargo check --all-targets --features test-support` — **passed**.
+- `cargo check --all-targets` — **passed**.
+- `cargo test --features test-support` — **passed: 337 unit + 19 integration** (10 `git_changes` + 2 `git_infrastructure` + 2 `git_operations` + 5 `single_instance`) + 0 doc-tests; 0 failed. Добавлены tests для confirmed launch-failure assessment, insufficient evidence fail-closed, ineligible launch/confirmed entries skipped, lifecycle DB startup preserving block, job_name binding нового confirmation; сохранены admission reconciliation/lost ACK/restart/independent repo tests.
+- `cargo clippy --all-targets --all-features -- -D warnings` — **passed**.
+- `cargo clippy --all-targets -- -D warnings` — **passed**.
+- `npm run typecheck` — **passed**.
+- `npm run lint` — **passed**.
+- `npm test -- --run` — **passed: 20 test files / 137 tests**, 0 failed. Добавлены/обновлены тесты Select All в заголовке `Changed files` (EN/RU), отсутствие Select All в write panel, headerAction в `ChangesFileList`, indeterminate/list-change/no-Git-side-effects.
+- `npm run build` — **passed**.
+- **Windows runtime smoke (isolated temp `LOCALAPPDATA`, copied unresolved journal, debug exe):** приложение запустилось, открыло existing schema v3 DB; startup log показал `unresolved_entries=1 inspected=1 confirmed=0 skipped=0 inspection_errors=0 launch_failures_blocked=1` и отдельную запись о trusted not-created confirmation, остающейся blocked. Реальные пользовательские данные не запускались/не изменялись; process остановлен после проверки лога. Визуальная проверка Recovery banner/Select All и наблюдение отсутствия console windows вручную не выполнялись (`UNVERIFIED`), Tauri release build не перезапускался.
+
+#### UNVERIFIED / ограничения
+
+- Старая unresolved launch-failure запись остаётся blocked; разрешение не выполнено (нет достаточного evidence/контракта manual resolution).
+- Визуальная Windows GUI-проверка Select All/переноса на узких экранах, Recovery banner, отсутствие видимых Git console windows при реальных preflight/hooks/GPG/SSH, release Tauri build/smoke остаются `UNVERIFIED`.
+- Real crash/restart Job recovery, `KILL_ON_JOB_CLOSE`, fallback Job assignment, signing/GCM/browser/hooks runtime, power loss/kernel crash остаются `UNVERIFIED`.
+
+### Stage 5.2.7 — Manual Recovery Resolution — Completed (manual-only, strict evidence; old entry still requires explicit future user action)
+
+**Статус:** реализован отдельный manual-only flow для строго ограниченного случая `stage`/`unstage`/`commit` + `outcome_recorded` + `blocked` + `outcome=failed` + trusted `not_created`/`no_process_created` + `launch_failure_verification_required`, с полным совпадением baseline/identity и двумя стабильными read-only snapshots. Автоматический startup flow по-прежнему ничего не разрешает. Конкретная старая unresolved-запись в пользовательских данных не изменялась и остаётся blocked до явного пользовательского действия и успешной проверки.
+
+#### 5.2.7.1 Contracts & validators
+
+- Добавлен `domain/manual_recovery.rs`: строгие (`deny_unknown_fields`) `ManualLaunchFailureEvidence` schema v1, отдельные `ManualRecoveryBaselineEvidence` / `ManualRecoveryObservedEvidence` / `ManualPathObservation` / `ManualPathIndexEntry` / `ManualProcessConfirmationRef` / `ManualResolutionConfirmation`.
+- Schema version строго 1; поддерживаются только Stage/Unstage/Commit; outcome/classification строго failed; process state strictly not_created; confirmation strictly no_process_created без PID/creation/session/active_processes; legacy `job_name=null` допустим, новый `job_name` обязан совпадать с journal; remote evidence запрещён; неизвестные поля/версии отклоняются.
+- Валидатор `validate_manual_launch_failure_resolution_for_entry` проверяет evidence относительно immutable journal entry, baseline/generation/hashes, HEAD/ref/index/worktree fingerprints, selected paths/per-path observations, stable snapshot hashes, lock/unexpected mutation flags, timestamps и outer `RecoveryResolution`. Существующий `LocalWriteEvidence` validator не ослаблялся.
+
+#### 5.2.7.2 Database Actor manual resolution
+
+- Добавлена отдельная DB Actor команда/метод `verify_and_resolve_manual_launch_failure_recovery_entry` и read-only `load_recovery_entry`.
+- Внутри `TransactionBehavior::Immediate` entry загружается заново, проверяется strict manual validator, затем выполняется conditional UPDATE только при `phase='outcome_recorded' AND recovery_state='blocked' AND outcome='failed' AND resolved_at IS NULL AND recovery_verification_json IS NULL`; affected rows обязан быть 1; commit только после проверки.
+- Обычный `verify_and_resolve_recovery_entry` явно отклоняет записи с `launch_failure_verification_required` — обходного пути нет. Trigger invariants не изменялись; migration v4 не потребовалась (v3 schema/triggers достаточны).
+- Lost ACK/timeout не считается успехом: DB command не повторяется автоматически, выполняется только authoritative readback через `refresh_from_journal`; при невозможности подтвердить состояние сохраняется uncertain/block, после рестарта состояние определяется фактическим journal.
+
+#### 5.2.7.3 Read-only inspection
+
+- Добавлен узкий `LocalWriteInspectionPort` (только resolve + capture snapshot; без build_process/write). `ManualRecoveryService` выполняет bounded read-only inspection с повторным canonical repository/worktree identity check до/между/после snapshots.
+- Снимаются два последовательных bounded snapshot (`S1`,`S2`) через существующий read-only snapshot v1: проверяются HEAD OID/ref, logical index fingerprint, HEAD tree, selected paths/worktree fingerprint/hash, snapshot hash v1, lock artifacts, filesystem/symlink/reparse errors.
+- Разрешение возможно только при `S1.hash == S2.hash == baseline.snapshot_hash`, совпадении HEAD/ref/index/worktree fingerprints и worktree key/paths, отсутствии lock artifacts. Иначе block сохраняется. Внешние процессы не блокируются: остаточный TOCTOU risk после последнего snapshot документирован; manual inspection не выполняет Git write, а последующий обычный write всё равно проходит собственный fresh preflight.
+
+#### 5.2.7.4 RecoveryService reservation/orchestration
+
+- Добавлен отдельный `ManualRecoveryReservation` (repository-scoped, target operation ID, backend-generated request ID) и `try_reserve_manual_recovery`; он отклоняет Closing, active normal reservation и другую manual reservation того же repository. Normal `try_reserve` отклоняет запись при активной manual reservation (`RECOVERY_INSPECTION_IN_PROGRESS`); независимые repository keys остаются параллельными.
+- Or `ManualRecoveryService`: explicit request → canonicalization → authoritative refresh → manual reservation → eligibility check → read-only inspection → backend evidence construction → reservation/db-start validation → atomic DB Actor operation → authoritative journal refresh → projection reconciliation → reservation release → response. Admission становится Open только по authoritative journal без unresolved entries; при других unresolved entries блокировка сохраняется. DB await никогда не выполняется под admission mutex; stale/closing reservation fail-closed.
+
+#### 5.2.7.5 IPC/DTO/errors
+
+- `RepositoryStateResponse` расширен безопасным `recoveryIssues` (`recoveryId`, `kind`, `reasonCode`, `eligibleForManualResolution`); никакие paths/hashes/stderr/ProcessConfirmation/evidence не передаются.
+- Добавлена команда `git_resolve_manual_recovery` с `ResolveManualRecoveryRequest { repositoryPath, recoveryId }` (`deny_unknown_fields`), response `{ recoveryId, status: resolved|stillBlocked|uncertain, reasonCode, admissionState, recoveryRequired, writeAllowed, remainingIssues }`. Frontend не может передать evidence/classification/baseline/confirmation.
+- Добавлены безопасные reason/error codes: `RECOVERY_ENTRY_NOT_FOUND`, `RECOVERY_ENTRY_INELIGIBLE`, `RECOVERY_IDENTITY_MISMATCH`, `RECOVERY_WORKTREE_MISMATCH`, `RECOVERY_BASELINE_MISMATCH`, `RECOVERY_EVIDENCE_INSUFFICIENT`, `RECOVERY_LOCK_ARTIFACTS_PRESENT`, `RECOVERY_INSPECTION_IN_PROGRESS`, `RECOVERY_RESOLUTION_UNCERTAIN`. `IPC_PROTOCOL_VERSION` остался 2; ts-rs bindings regenerated штатным тестом.
+
+#### 5.2.7.6 Frontend Git Operations UI
+
+- Recovery banner показывает локализованный список issues и причину; для eligible issue доступна явная кнопка `Inspect and resolve recovery: {kind}`. На время запроса кнопка disabled/показывается `Inspecting repository…`.
+- После ответа UI обязательно запрашивает актуальный `getRepositoryState`; success показывается только после authoritative ответа/refresh, stillBlocked сохраняет banner, uncertain не показывает success, automatic retry отсутствует. Manual command не вызывается на mount/refresh/открытии вкладки.
+- EN/RU полностью синхронизированы; Changes остаётся review/diff; Git Operations содержит Stage/Unstage/Commit; порядок вкладок и Select All в заголовке Changed files сохранены; Stage All/Unstage All/Discard отсутствуют.
+
+#### Проверки (фактические результаты)
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo check --all-targets --features test-support` — passed.
+- `cargo check --all-targets` — passed.
+- `cargo test --features test-support` — passed: **363 unit + 19 integration** (0 failed).
+- `cargo clippy --all-targets --all-features -- -D warnings` — passed.
+- `cargo clippy --all-targets -- -D warnings` — passed.
+- `npm run typecheck` — passed.
+- `npm run lint` — passed.
+- `npm test -- --run` — passed: **20 test files / 143 tests**, 0 failed.
+- `npm run build` — passed.
+- Добавлены tests: domain evidence validation (valid/unknown fields/schema/baseline/confirmation/locks/timestamps); DB actor atomic/manual-only gate/wrong entry/duplicate/rollback/restart; RecoveryService manual reservation/manual-manual/manual-normal/independence/closing/stale/uncertain; real-Git service tests exact match/head-index-worktree mismatch/locks/identity/linked worktree/incomplete baseline/unsupported kind/unstable snapshots/concurrent manual/lost ACK timeout; frontend banner/eligibility/button/pending/success/stillBlocked/uncertain/no-auto-call/EN-RU/no-evidence request.
+
+#### UNVERIFIED / ограничения
+
+- Конкретная старая unresolved-запись в пользовательских данных не разрешалась; она остаётся blocked до запуска новой сборки, открытия правильного repository и явного нажатия manual resolution при точном совпадении baseline.
+- Реальная визуальная GUI-проверка нового Recovery banner/кнопки, Tauri release build/smoke, ручное наблюдение console windows, реальные crash/restart Job recovery, `KILL_ON_JOB_CLOSE`, fallback Job assignment, signing/GCM/browser/hooks runtime, power loss/kernel crash остаются `UNVERIFIED`.

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -127,6 +127,23 @@ describe('ChangesFileList', () => {
     expect(addedButton).toHaveAttribute('aria-pressed', 'false');
     await user.click(addedButton);
     expect(onSelect).toHaveBeenCalledWith(files[1]);
+  });
+
+  it('renders header action next to the Changed files heading', () => {
+    renderWithQuery(
+      <ChangesFileList
+        files={files}
+        selectedPath={null}
+        onSelect={vi.fn()}
+        headerAction={<label><input type="checkbox" /> Select all</label>}
+      />,
+    );
+    const region = screen.getByRole('region', { name: 'Changed files' });
+    const heading = within(region).getByRole('heading', {
+      name: 'Changed files',
+    });
+    const selectAll = within(region).getByLabelText('Select all');
+    expect(heading.parentElement).toContainElement(selectAll);
   });
 
   it('keeps duplicate basenames, Unicode and long paths distinct and selectable', async () => {

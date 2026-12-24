@@ -2,6 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub const LAUNCH_FAILURE_VERIFICATION_REQUIRED: &str = "launch_failure_verification_required";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationOutcome {
@@ -271,6 +273,17 @@ pub enum ConfirmationMethod {
     JobActiveProcessesZero,
     JobAbsentPidAbsent,
     JobAbsentPidReused,
+}
+
+impl ConfirmationMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoProcessCreated => "no_process_created",
+            Self::JobActiveProcessesZero => "job_active_processes_zero",
+            Self::JobAbsentPidAbsent => "job_absent_pid_absent",
+            Self::JobAbsentPidReused => "job_absent_pid_reused",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -808,6 +821,8 @@ pub struct RecoveryBaseline {
 /// repository-relative paths and OIDs; never credentials or content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct RecoveryPayload {
+    #[serde(default)]
+    pub worktree_key: Option<String>,
     #[serde(default)]
     pub paths: Vec<String>,
     #[serde(default)]

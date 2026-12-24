@@ -20,7 +20,7 @@ export function resetUiStore(): void {
     activeSection: 'app-info',
     sidebarCollapsed: false,
     settingsDirty: false,
-    changesRepositoryPath: '',
+    activeRepositoryPath: '',
     notification: null,
   });
 }
