@@ -3,9 +3,11 @@ import { useMemo, useState } from 'react';
 import { ErrorState } from '../../components/ErrorState';
 import { LoadingState } from '../../components/LoadingState';
 import { useGitHistory } from '../../hooks/useGitHistory';
+import { useCommitDiff } from '../../hooks/useCommitDiff';
 import { useI18n } from '../../i18n';
 import { useAppStore } from '../../stores/appStore';
 import { CommitDetails } from './CommitDetails';
+import { CommitDiffPanel } from './CommitDiff';
 import { HistoryList } from './HistoryList';
 import { HistoryToolbar } from './HistoryToolbar';
 import {
@@ -23,7 +25,7 @@ export function HistoryPage() {
   const [selectedOid, setSelectedOid] = useState<string | null>(null);
   const selectionKey = `${repositoryPath}\u0000${historyFilterKey(
     history.filter,
-  )}\u0000${history.data?.snapshotId ?? ''}`;
+  )}\u0000${history.search}\u0000${history.path}\u0000${history.data?.snapshotId ?? ''}`;
   const [selectionForKey, setSelectionForKey] = useState(selectionKey);
   if (selectionForKey !== selectionKey) {
     setSelectionForKey(selectionKey);
@@ -37,6 +39,11 @@ export function HistoryPage() {
     selectedOid === null
       ? null
       : commits.find((commit) => commit.oid === selectedOid) ?? null;
+  const commitDiff = useCommitDiff(
+    repositoryPath,
+    data?.snapshotId ?? null,
+    selectedCommit?.oid ?? null,
+  );
   const requiresRefresh = historyErrorRequiresRefresh(history.moreError);
 
   const showNoRepository = repositoryPath.length === 0;
@@ -73,6 +80,8 @@ export function HistoryPage() {
           </div>
           <HistoryToolbar
             filter={history.filter}
+            search={history.search}
+            path={history.path}
             refs={history.refs}
             disabled={showNoRepository}
             loading={history.loading}
@@ -80,6 +89,8 @@ export function HistoryPage() {
             cancelling={history.cancelling}
             operationPresent={history.operationPresent}
             onFilterChange={history.setFilter}
+            onSearchChange={history.setSearch}
+            onPathChange={history.setPath}
             onRefresh={history.refresh}
             onCancel={() => {
               void history.cancel();
@@ -209,7 +220,20 @@ export function HistoryPage() {
               commit={selectedCommit}
               refs={history.refs}
               headOid={data.headOid}
-            />
+            >
+              {selectedCommit ? (
+                <CommitDiffPanel
+                  diff={commitDiff.diff}
+                  loading={commitDiff.loading}
+                  error={commitDiff.error}
+                  cancelling={commitDiff.cancelling}
+                  operationPresent={commitDiff.operationPresent}
+                  onCancel={() => {
+                    void commitDiff.cancel();
+                  }}
+                />
+              ) : null}
+            </CommitDetails>
           </div>
         ) : null}
       </div>

@@ -217,6 +217,7 @@ impl GitCommand {
         repository_root: &RepositoryRoot,
         tips: &[CommitOid],
         max_count: usize,
+        path: Option<&crate::domain::changes::RepoPath>,
     ) -> Result<Self, GitError> {
         if tips.is_empty() {
             return Err(GitError::simple(GitErrorKind::CommandConfiguration(
@@ -244,10 +245,12 @@ impl GitCommand {
         }
 
         // Fixed output format: OID, parents, author name/email/time,
-        // committer name/email/time, subject. `-z` terminates each record
-        // with NUL while internal fields use explicit `%x00` separators.
-        const HISTORY_LOG_FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s";
+        // committer name/email/time, subject, bounded body. `-z` terminates
+        // each record with NUL while internal fields use explicit `%x00`.
+        const HISTORY_LOG_FORMAT: &str =
+            "%H%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s%x00%b";
         let mut args: Vec<OsString> = [
+            "--literal-pathspecs",
             "-c",
             "core.fsmonitor=false",
             "log",
@@ -266,13 +269,60 @@ impl GitCommand {
         for tip in tips {
             args.push(OsString::from(tip.as_str()));
         }
-        // No pathspec is requested; `--` prevents any trailing argument from
-        // being interpreted as a revision or path.
+        // Validated revisions are terminated by `--`; an optional validated
+        // literal RepoPath is the only pathspec ever passed to Git.
         args.push(OsString::from("--"));
+        if let Some(path) = path {
+            args.push(OsString::from(path.as_str()));
+        }
         Ok(Self {
             repository_root: repository_root.clone(),
             args,
             operation_name: "local.history-log",
+        })
+    }
+
+    /// Read-only commit diff against an explicit parent (or the root commit
+    /// semantics when no parent exists). Both object ids are validated, no
+    /// revision syntax, pathspec magic or external diff/textconv is allowed.
+    pub(crate) fn local_commit_diff(
+        repository_root: &RepositoryRoot,
+        parent: Option<&CommitOid>,
+        commit: &CommitOid,
+    ) -> Result<Self, GitError> {
+        validate_git_oid(commit.as_str())?;
+        let mut args: Vec<OsString> = [
+            "-c",
+            "core.fsmonitor=false",
+            "diff-tree",
+            "--no-commit-id",
+            "--root",
+            "-p",
+            "-r",
+            "--find-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--unified=3",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        match parent {
+            Some(parent_oid) => {
+                validate_git_oid(parent_oid.as_str())?;
+                args.push(OsString::from(parent_oid.as_str()));
+                args.push(OsString::from(commit.as_str()));
+            }
+            None => {
+                args.push(OsString::from(commit.as_str()));
+            }
+        }
+        args.push(OsString::from("--"));
+        Ok(Self {
+            repository_root: repository_root.clone(),
+            args,
+            operation_name: "local.commit-diff",
         })
     }
 

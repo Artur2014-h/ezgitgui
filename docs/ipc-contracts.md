@@ -164,7 +164,7 @@ Git operations, operation management and IPC use the unified `AppError` envelope
 
 Write requests never accept Git argv, refs, environment variables or pathspec magic. Discard and Stage All have no IPC commands.
 
-## Stage 5.3 — Read-Only Commit Graph & History Foundation (IPC protocol version 3)
+## Stage 5.3 — Read-Only Commit Graph & History Foundation (historical IPC protocol version 3 contract; extended by Stage 5.4)
 
 `IPC_PROTOCOL_VERSION` is bumped from `2` to `3`. Existing commands keep their contracts; `GetOperationResponse` gains a required nullable `historyResult: HistoryPageDto | null`. History requests never accept OIDs, revisions, raw ref names for Git, offsets, format strings, env vars or argv from the frontend.
 
@@ -174,7 +174,7 @@ Write requests never accept Git argv, refs, environment variables or pathspec ma
   - Request `StartGitHistoryRequest` (`deny_unknown_fields`, camelCase): `{ repositoryPath: string, filter?: HistoryFilterDto | null, pageSize?: number | null, snapshotId?: string | null, cursor?: string | null }`.
   - `pageSize` defaults to `100`, allowed range `1..=200`.
   - `snapshotId` and `cursor` must be provided together (both or neither); each is an opaque backend-issued token: exactly 64 lowercase hexadecimal characters (256-bit CSPRNG). Both present = page request for an existing snapshot; neither present = new initial snapshot. Only two of these combinations are accepted.
-  - `filter` defaults to `{ kind: "head", name: null }` for initial requests; on page requests it is optional but if provided must match the snapshot's filter.
+  - `filter` defaults to `{ kind: "head", name: null }` for initial requests; page requests must supply the matching filter (`filter` omission or a different value returns `HISTORY_REQUEST_INVALID`; the stored filter is always canonical, never absent).
   - Response `StartGitOperationResponse`: `{ operationId, state: "running" }`; result is retrieved through `git_get_operation`.
 - `HistoryFilterDto = { kind: HistoryFilterKindDto, name: string | null }`; `HistoryFilterKindDto = "head" | "allLocalRefs" | "branch" | "tag"`:
   - `head` and `allLocalRefs` require `name = null`;
@@ -185,15 +185,15 @@ Write requests never accept Git argv, refs, environment variables or pathspec ma
   - `HistoryRefDto`: `{ fullName, shortName, kind: "branch" | "tag", targetOid }`; deterministic order by `fullName`; at most 512 local refs.
   - `HistoryCommitDto`: `{ oid, parents: string[], authorName, authorEmail, authorTimestamp, committerName, committerEmail, committerTimestamp, subject }`; timestamps are Unix seconds (`number`); no commit body/diff/patch.
   - Limits: OID 40/64 hex; max 64 parents; identity name/email max 512 bytes each; subject max 1024 bytes; full ref 512 bytes; short ref 256 bytes. Values exceeding limits fail the read (no silent truncation); invalid UTF-8 is replaced with U+FFFD within the byte limit; timestamps require strict decimal format.
-  - `nextCursor` is single-use and bound to the snapshot, repository and filter; consumed/invalid/unrelated cursors are rejected. `hasMore` indicates another page; `reachedLimit = true` when the snapshot stopped at the 2000-commit capture limit.
+  - `nextCursor` is single-use and bound to the snapshot, repository and context (filter, and in Stage 5.4 search/path); consumed/invalid/unrelated cursors are rejected. `hasMore` indicates another page; `reachedLimit = true` when the snapshot stopped at the 2000-commit capture limit.
   - Snapshots are backend-owned, in-memory only (no persistence): idle TTL 5 minutes, max 8 snapshots with LRU eviction. Page requests never invoke Git; only initial snapshots run read-only Git. Refs are compared before and after the log read; any change returns `HISTORY_SNAPSHOT_STALE` with no auto-retry.
-  - Unborn repositories or filters whose tips resolve to no commits return an empty commit page (`hasMore=false`, `reachedLimit=false`); a missing selected branch/tag returns `HISTORY_REF_NOT_FOUND`.
+  - Unborn repositories, filters whose tips resolve to no commits, or valid path/search filters with no matching commits return an empty commit page (`hasMore=false`, `reachedLimit=false`); a missing selected branch/tag returns `HISTORY_REF_NOT_FOUND`.
 
 ### History errors / safe boundary
 
-- `HISTORY_REQUEST_INVALID` (`Validation`): invalid filter/name combination, both/only one snapshot token, malformed request; invalid page size or malformed tokens map to `HISTORY_REQUEST_INVALID` / `HISTORY_CURSOR_INVALID` as appropriate.
+- `HISTORY_REQUEST_INVALID` (`Validation`): invalid filter/name combination, both/only one snapshot token, malformed request, page context mismatch (filter/search/path presence or value differs from the stored snapshot); invalid page size or malformed tokens map to `HISTORY_REQUEST_INVALID` / `HISTORY_CURSOR_INVALID` as appropriate.
 - `GIT_OUTPUT_TOO_LARGE` (`Validation`): history stdout exceeds 2 MiB read-only runner limit.
-- `GIT_OUTPUT_INVALID` (`Internal`, `GIT_EXECUTION_FAILED` for non-zero/spawn/read failures as before): malformed history/refs/log output, duplicate commit OIDs, metadata limit violation, unexpected empty log for validated tips.
+- `GIT_OUTPUT_INVALID` (`Internal`, `GIT_EXECUTION_FAILED` for non-zero/spawn/read failures as before): non-empty malformed history/refs/log output, duplicate commit OIDs or metadata limit violation. A successful empty `git log` result for validated tips (including a valid path with no matching commits) is valid and returns an empty page, never `GIT_OUTPUT_INVALID`.
 - `HISTORY_SNAPSHOT_NOT_FOUND` (`NotFound`): unknown/evicted snapshot; reload history.
 - `HISTORY_SNAPSHOT_EXPIRED` (`Unavailable`, retryable): snapshot idle TTL elapsed; reload history.
 - `HISTORY_CURSOR_INVALID` (`Validation`): malformed/already-used/cursor mismatch/out-of-bounds page cursor.
@@ -210,3 +210,40 @@ Write requests never accept Git argv, refs, environment variables or pathspec ma
 - Preflight/reservation occurs before durable journal prepare; any uncertainty after prepare remains fail-closed/blocked and no process replay occurs.
 - Cancellation is a request: the actual terminal result is derived from trusted process confirmation plus Git postcondition verification. A commit that actually succeeded can be reported `succeeded` after a cancel request.
 - Write operation results never include commit messages, raw stderr/stdout, file contents, credentials or absolute paths.
+
+## Stage 5.4 — History Read-Only Extensions (IPC protocol version 4)
+
+`IPC_PROTOCOL_VERSION` is bumped from `3` to `4`. Existing commands retain their contracts; `StartGitHistoryRequest` gains optional `search` and `path`, `HistoryCommitDto` gains bounded `body`, `GetOperationResponse` gains required nullable `commitDiffResult`, and a new snapshot-scoped command `git_start_commit_diff` is added.
+
+### Commands
+
+- `git_start_history` request adds:
+  - `search?: string | null` — trimmed UTF-8 query, 1..=256 bytes, no NUL/control characters; empty/whitespace is treated as absent. Matching is case-insensitive substring over subject, body, author name/email and committer name/email. Search runs in backend memory over the captured snapshot commits (≤2000); the query is never passed to Git.
+  - `path?: string | null` — validated repository-relative `RepoPath` using `/` separators, no absolute/UNC/drive/`..`/NUL/symlink traversal. Passed to `git log` only as a literal pathspec after terminating `--`; no `--follow`, rename following or pathspec magic.
+  - On page requests, context must match the stored snapshot strictly: `filter` must be present and equal the stored filter; `search` and `path` are `Option` fields compared including presence (`None` only matches a snapshot captured without that field; `Some` must equal the stored value). Any presence/value mismatch returns `HISTORY_REQUEST_INVALID` without consuming the cursor.
+  - A successful `git log` with empty output for validated tips and a valid path with no matching commits returns a valid empty page; non-empty malformed/oversized output still fails the strict parser/runner limits.
+  - Snapshot identity includes repository path, filter, search and path; snapshots remain immutable, in-memory, TTL 5 min idle, max 8 LRU, max 2000 commits and 512 refs. `reachedLimit` preserves whether the raw capture hit the 2000-commit limit; search/path filtering is applied to the bounded captured set.
+- `HistoryCommitDto` adds `body: string` — bounded commit body (16 KiB max, invalid UTF-8 replaced with U+FFFD within raw byte limit, NUL rejected, no silent truncation). It contains no diff/patch.
+- `git_start_commit_diff`:
+  - Request `StartGitCommitDiffRequest` (`deny_unknown_fields`, camelCase): `{ repositoryPath, snapshotId, commitOid }`.
+  - `snapshotId` is a 64 lowercase hex opaque backend token; `commitOid` is 40/64 hex and must belong to the referenced snapshot for the same repository. Unknown/expired snapshot and cursor/snapshot errors use existing `HISTORY_SNAPSHOT_*` codes; invalid/forged commit selection returns `HISTORY_REQUEST_INVALID`.
+  - Response `StartGitOperationResponse`; result via `git_get_operation` in required nullable `commitDiffResult`.
+  - `CommitDiffDto`: `{ snapshotId, commitOid, parentOid: string | null, files: CommitDiffFileDto[] }`.
+  - `CommitDiffFileDto`: `{ path, oldPath: string | null, isBinary, modeChanged, hunks: DiffHunkDto[], stats: DiffStatsDto }`; no `scope` field.
+  - Semantics: non-root commit compares first parent tree to commit tree; root commit uses Git `--root` empty-tree semantics; merge commits use first-parent semantics (no combined diff). Renames use `--find-renames`; external diff/textconv/color are disabled; binary files are represented by `isBinary=true` with no hunks. Output uses existing read-only runner limits (10s timeout, 2 MiB stdout/stderr limits, cancellation) and existing Diff parser limits (max 100 000 lines); malformed/oversized diff fails the whole read. Empty commit diff returns an empty `files` list.
+  - Backend executes only fixed `git diff-tree --no-commit-id --root -p -r --find-renames --no-ext-diff --no-textconv --no-color --unified=3` with validated parent/commit OIDs and terminating `--`; no revision expressions, shell, argv, pathspec magic or working tree/index mutation.
+- `GetOperationResponse` fields now: `operationId`, `state`, `sequence`, nullable `status`, `fileDiff`, `writeResult`, `historyResult`, `commitDiffResult`, `error` (all result fields are required nullable).
+
+### UI/frontend safety
+
+- History toolbar adds bounded search input (max 256 chars client-side, backend authoritative) and path input (RepoPath; max 1024 client-side, backend authoritative) with explicit submit/clear; changing search/path resets snapshot/selection and cancels replaced operations.
+- Selecting a commit shows bounded body in Commit Details and starts read-only `git_start_commit_diff` only for the selected commit from the current snapshot. The diff panel shows loading/cancelling/error/empty/binary/mode/stats/hunks; no apply-patch, checkout or repository mutation is available.
+- Graph navigation remains read-only: selection, filters, search/path, Load More, Refresh and local-ref navigation; mutating checkout/merge/rebase/reset/cherry-pick/revert/stash actions remain outside this scope.
+- Discard remains deferred/not implemented pending a TOCTOU-resistant security design and explicit owner risk acceptance; Repository Manager and full Recovery UI remain outside Stage 5.4.
+
+### Stage 5.4.1 — Bugfix & Hardening (F-01–F-04)
+
+- `IPC_PROTOCOL_VERSION` remains `4`; request/response DTO shapes and error codes are unchanged. The F-01–F-04 fixes are behavior/hardening/documentation changes only.
+- Empty valid path-history (no matching commits) returns an empty snapshot/page instead of `HistoryParse`/`GIT_OUTPUT_INVALID`; strict parsing still rejects malformed/oversized non-empty output.
+- Page-request context binding is strict as described above; mismatch is `HISTORY_REQUEST_INVALID` and does not consume the single-use cursor. Existing valid pagination and snapshot TTL/LRU/stale-ref behavior are unchanged.
+- History error mapping tests explicitly cover every `History*` variant without collapsing into `INTERNAL_ERROR`; full automated results and the remaining Windows/Tauri runtime `UNVERIFIED` checklist are recorded in `PROGRESS.md`. Stage 5 Final Closure is not performed; Discard remains deferred/NOT IMPLEMENTED.

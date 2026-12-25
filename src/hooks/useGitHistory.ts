@@ -48,6 +48,10 @@ export interface HistorySnapshotData {
 export interface UseGitHistoryResult {
   filter: HistoryFilterDto;
   setFilter: (filter: HistoryFilterDto) => void;
+  search: string;
+  setSearch: (search: string) => void;
+  path: string;
+  setPath: (path: string) => void;
   refs: HistoryRefDto[];
   data: HistorySnapshotData | null;
   initialError: AppError | null;
@@ -67,6 +71,8 @@ interface HistoryRequest {
   mode: 'initial' | 'more';
   repositoryPath: string;
   filterKey: string;
+  searchKey: string;
+  pathKey: string;
 }
 
 const manualHistoryQuery = () =>
@@ -91,6 +97,8 @@ export function useGitHistory(
   const [filter, setFilterState] = useState<HistoryFilterDto>(
     DEFAULT_HISTORY_FILTER,
   );
+  const [search, setSearchState] = useState('');
+  const [path, setPathState] = useState('');
   const [refs, setRefs] = useState<HistoryRefDto[]>([]);
   const [data, setData] = useState<HistorySnapshotData | null>(null);
   const [initialError, setInitialError] = useState<AppError | null>(null);
@@ -107,11 +115,15 @@ export function useGitHistory(
   if (repositoryForKey !== repositoryPath) {
     setRepositoryForKey(repositoryPath);
     setFilterState(DEFAULT_HISTORY_FILTER);
+    setSearchState('');
+    setPathState('');
     setRefs([]);
   }
 
   const filterKey = historyFilterKey(filter);
-  const requestKey = `${repositoryPath}\u0000${filterKey}\u0000${refreshNonce}`;
+  const searchKey = search.trim();
+  const pathKey = path.trim();
+  const requestKey = `${repositoryPath}\u0000${filterKey}\u0000${searchKey}\u0000${pathKey}\u0000${refreshNonce}`;
   const [stateKey, setStateKey] = useState(requestKey);
   if (stateKey !== requestKey) {
     setStateKey(requestKey);
@@ -160,6 +172,8 @@ export function useGitHistory(
           pageSize: null,
           snapshotId: null,
           cursor: null,
+          search: searchKey || null,
+          path: pathKey || null,
         });
         if (!active || sequence !== seqRef.current) {
           void cancelOperationSilently(started.operationId);
@@ -172,6 +186,8 @@ export function useGitHistory(
           mode: 'initial',
           repositoryPath,
           filterKey: requestedFilterKey,
+          searchKey,
+          pathKey,
         });
       } catch (caught: unknown) {
         if (!active || sequence !== seqRef.current) {
@@ -202,14 +218,16 @@ export function useGitHistory(
         }
       }
     };
-  }, [filter, filterKey, refreshNonce, repositoryPath]);
+  }, [filter, filterKey, pathKey, refreshNonce, repositoryPath, searchKey]);
 
   const historyOperation = useGitOperation(request?.operationId ?? null);
   const requestMatches =
     request !== null &&
     repositoryPath.length > 0 &&
     request.repositoryPath === repositoryPath &&
-    request.filterKey === filterKey;
+    request.filterKey === filterKey &&
+    request.searchKey === searchKey &&
+    request.pathKey === pathKey;
   const currentOperation = requestMatches
     ? historyOperation.operation
     : null;
@@ -427,6 +445,16 @@ export function useGitHistory(
     );
   }, []);
 
+  const setSearch = useCallback((next: string) => {
+    const trimmed = next.trim();
+    setSearchState((previous) => (previous === trimmed ? previous : trimmed));
+  }, []);
+
+  const setPath = useCallback((next: string) => {
+    const trimmed = next.trim();
+    setPathState((previous) => (previous === trimmed ? previous : trimmed));
+  }, []);
+
   const refresh = useCallback(() => {
     if (!repositoryPath) {
       return;
@@ -465,6 +493,8 @@ export function useGitHistory(
           pageSize: null,
           snapshotId,
           cursor,
+          search: searchKey || null,
+          path: pathKey || null,
         });
         if (sequence !== seqRef.current) {
           void cancelOperationSilently(started.operationId);
@@ -477,6 +507,8 @@ export function useGitHistory(
           mode: 'more',
           repositoryPath,
           filterKey: requestedFilterKey,
+          searchKey,
+          pathKey,
         });
       } catch (caught: unknown) {
         if (sequence !== seqRef.current) {
@@ -492,8 +524,10 @@ export function useGitHistory(
     historyOperation.isLoading,
     moreError,
     operationState,
+    pathKey,
     repositoryPath,
     requestMatches,
+    searchKey,
     startingMode,
   ]);
 
@@ -516,6 +550,10 @@ export function useGitHistory(
     () => ({
       filter,
       setFilter,
+      search,
+      setSearch,
+      path,
+      setPath,
       refs,
       data,
       initialError,
@@ -541,9 +579,13 @@ export function useGitHistory(
       moreError,
       operationPresent,
       operationState,
+      path,
       refs,
       refresh,
+      search,
       setFilter,
+      setPath,
+      setSearch,
     ],
   );
 }

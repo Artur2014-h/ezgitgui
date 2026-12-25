@@ -78,6 +78,7 @@ function mergeEvent(
       sequence: event.sequence,
       writeResult: previous.writeResult ?? null,
       historyResult: previous.historyResult ?? null,
+      commitDiffResult: previous.commitDiffResult ?? null,
       error: event.error,
     };
   }
@@ -89,6 +90,7 @@ function mergeEvent(
     fileDiff: null,
     writeResult: null,
     historyResult: null,
+    commitDiffResult: null,
     error: event.error,
   };
 }

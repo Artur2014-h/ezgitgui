@@ -37,6 +37,7 @@ function commit(
     committerEmail: 'bob@example.com',
     committerTimestamp: 1700001000 + value,
     subject,
+    body: '',
   };
 }
 

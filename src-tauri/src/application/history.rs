@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 use crate::application::cancellation::CancellationToken;
 use crate::application::csp_rng::{random_hex_32, CspRngError};
 use crate::application::git_ports::{ChangesError, ChangesErrorKind, GitHistoryPort};
+use crate::domain::changes::{FileDiff, RepoPath};
 use crate::domain::history::{
-    validate_page_size, HistoryCommit, HistoryCursor, HistoryFilter, HistoryModelError,
-    HistoryPage, HistorySnapshotId, LocalRefsSnapshot, MAX_LOADED_COMMITS, OPAQUE_TOKEN_HEX_LEN,
+    validate_page_size, CommitOid, HistoryCommit, HistoryCursor, HistoryFilter, HistoryModelError,
+    HistoryPage, HistorySearchQuery, HistorySnapshotId, LocalRefsSnapshot, MAX_LOADED_COMMITS,
+    OPAQUE_TOKEN_HEX_LEN,
 };
 
 /// Frozen Stage 5.3 snapshot lifetime, capacity and page limits.
@@ -28,6 +30,8 @@ pub enum HistoryRequest {
         repository_path: PathBuf,
         filter: HistoryFilter,
         page_size: usize,
+        search: Option<HistorySearchQuery>,
+        path: Option<RepoPath>,
     },
     Page {
         repository_path: PathBuf,
@@ -35,7 +39,114 @@ pub enum HistoryRequest {
         page_size: usize,
         snapshot_id: HistorySnapshotId,
         cursor: HistoryCursor,
+        search: Option<HistorySearchQuery>,
+        path: Option<RepoPath>,
     },
+}
+
+/// Typed request for a read-only commit diff. The commit must belong to an
+/// existing immutable backend history snapshot; frontend never supplies a
+/// revision expression or raw Git argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitDiffRequest {
+    repository_path: PathBuf,
+    snapshot_id: HistorySnapshotId,
+    commit_oid: CommitOid,
+}
+
+impl CommitDiffRequest {
+    pub fn new(
+        repository_path: PathBuf,
+        snapshot_id: HistorySnapshotId,
+        commit_oid: CommitOid,
+    ) -> Self {
+        Self {
+            repository_path,
+            snapshot_id,
+            commit_oid,
+        }
+    }
+
+    pub fn repository_path(&self) -> &Path {
+        &self.repository_path
+    }
+
+    pub fn snapshot_id(&self) -> &HistorySnapshotId {
+        &self.snapshot_id
+    }
+
+    pub fn commit_oid(&self) -> &CommitOid {
+        &self.commit_oid
+    }
+
+    pub fn estimated_size(&self) -> usize {
+        self.repository_path.as_os_str().len()
+            + self.snapshot_id.as_str().len()
+            + self.commit_oid.as_str().len()
+    }
+}
+
+/// Bounded read-only commit diff result. Files are parsed from unified diff
+/// output produced by the infrastructure adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCommitDiff {
+    snapshot_id: HistorySnapshotId,
+    commit_oid: CommitOid,
+    parent_oid: Option<CommitOid>,
+    files: Vec<FileDiff>,
+}
+
+impl HistoryCommitDiff {
+    pub fn new(
+        snapshot_id: HistorySnapshotId,
+        commit_oid: CommitOid,
+        parent_oid: Option<CommitOid>,
+        files: Vec<FileDiff>,
+    ) -> Self {
+        Self {
+            snapshot_id,
+            commit_oid,
+            parent_oid,
+            files,
+        }
+    }
+
+    pub fn snapshot_id(&self) -> &HistorySnapshotId {
+        &self.snapshot_id
+    }
+
+    pub fn commit_oid(&self) -> &CommitOid {
+        &self.commit_oid
+    }
+
+    pub fn parent_oid(&self) -> Option<&CommitOid> {
+        self.parent_oid.as_ref()
+    }
+
+    pub fn files(&self) -> &[FileDiff] {
+        &self.files
+    }
+
+    pub fn estimated_size(&self) -> usize {
+        let mut size = std::mem::size_of::<Self>()
+            .saturating_add(self.snapshot_id.as_str().len())
+            .saturating_add(self.commit_oid.as_str().len())
+            .saturating_add(self.parent_oid.as_ref().map_or(0, |oid| oid.as_str().len()));
+        for diff in &self.files {
+            size = size.saturating_add(std::mem::size_of::<FileDiff>());
+            size = size.saturating_add(diff.path().as_str().len());
+            if let Some(old_path) = diff.old_path() {
+                size = size.saturating_add(old_path.as_str().len());
+            }
+            for hunk in diff.hunks() {
+                size = size.saturating_add(hunk.header().len());
+                for line in hunk.lines() {
+                    size = size.saturating_add(line.content().len());
+                }
+            }
+        }
+        size
+    }
 }
 
 impl HistoryRequest {
@@ -44,16 +155,22 @@ impl HistoryRequest {
             Self::Initial {
                 repository_path,
                 filter,
+                search,
+                path,
                 ..
             } => repository_path
                 .as_os_str()
                 .len()
-                .saturating_add(filter.ref_name().map_or(0, |name| name.as_str().len())),
+                .saturating_add(filter.ref_name().map_or(0, |name| name.as_str().len()))
+                .saturating_add(search.as_ref().map_or(0, |query| query.as_str().len()))
+                .saturating_add(path.as_ref().map_or(0, |path| path.as_str().len())),
             Self::Page {
                 repository_path,
                 filter,
                 snapshot_id,
                 cursor,
+                search,
+                path,
                 ..
             } => repository_path
                 .as_os_str()
@@ -65,7 +182,9 @@ impl HistoryRequest {
                         .map_or(0, |name| name.as_str().len()),
                 )
                 .saturating_add(snapshot_id.as_str().len())
-                .saturating_add(cursor.as_str().len()),
+                .saturating_add(cursor.as_str().len())
+                .saturating_add(search.as_ref().map_or(0, |query| query.as_str().len()))
+                .saturating_add(path.as_ref().map_or(0, |path| path.as_str().len())),
         }
     }
 }
@@ -73,6 +192,8 @@ impl HistoryRequest {
 struct SnapshotEntry {
     repository_path: PathBuf,
     filter: HistoryFilter,
+    search: Option<HistorySearchQuery>,
+    path: Option<RepoPath>,
     refs: LocalRefsSnapshot,
     commits: Vec<HistoryCommit>,
     cursors: HashMap<String, usize>,
@@ -143,9 +264,18 @@ impl HistoryService {
                 repository_path,
                 filter,
                 page_size,
+                search,
+                path,
             } => {
-                self.initial_page(&repository_path, filter, page_size, cancellation)
-                    .await
+                self.initial_page(
+                    &repository_path,
+                    filter,
+                    page_size,
+                    search,
+                    path,
+                    cancellation,
+                )
+                .await
             }
             HistoryRequest::Page {
                 repository_path,
@@ -153,21 +283,28 @@ impl HistoryService {
                 page_size,
                 snapshot_id,
                 cursor,
+                search,
+                path,
             } => self.page_from_snapshot(
                 &repository_path,
                 filter.as_ref(),
                 page_size,
                 &snapshot_id,
                 &cursor,
+                search.as_ref(),
+                path.as_ref(),
             ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn initial_page(
         &self,
         repository_path: &Path,
         filter: HistoryFilter,
         page_size: usize,
+        search: Option<HistorySearchQuery>,
+        path: Option<RepoPath>,
         cancellation: CancellationToken,
     ) -> Result<HistoryPage, ChangesError> {
         let page_size = validate_page_size(Some(page_size)).map_err(map_model_error)?;
@@ -200,6 +337,7 @@ impl HistoryService {
                     repository_path,
                     &tips,
                     MAX_LOADED_COMMITS + 1,
+                    path.as_ref(),
                     cancellation.clone(),
                 )
                 .await?;
@@ -224,6 +362,9 @@ impl HistoryService {
                         reason: "history log returned a duplicate commit".to_owned(),
                     }));
                 }
+            }
+            if let Some(query) = &search {
+                commits.retain(|commit| query.matches(commit));
             }
             (commits, reached_limit)
         };
@@ -275,6 +416,8 @@ impl HistoryService {
             SnapshotEntry {
                 repository_path: repository_path.to_path_buf(),
                 filter: filter.clone(),
+                search,
+                path,
                 refs: refs_before.clone(),
                 commits,
                 cursors,
@@ -296,6 +439,7 @@ impl HistoryService {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn page_from_snapshot(
         &self,
         repository_path: &Path,
@@ -303,6 +447,8 @@ impl HistoryService {
         page_size: usize,
         snapshot_id: &HistorySnapshotId,
         cursor: &HistoryCursor,
+        search: Option<&HistorySearchQuery>,
+        path: Option<&RepoPath>,
     ) -> Result<HistoryPage, ChangesError> {
         let page_size = validate_page_size(Some(page_size)).map_err(map_model_error)?;
         let now = (self.clock)();
@@ -328,12 +474,20 @@ impl HistoryService {
                 "history snapshot does not belong to the requested repository",
             ));
         }
-        if let Some(requested_filter) = filter {
-            if *requested_filter != entry.filter {
-                return Err(ChangesError::history_request_invalid(
-                    "history snapshot filter does not match the request",
-                ));
-            }
+        if !snapshot_field_matches(Some(&entry.filter), filter) {
+            return Err(ChangesError::history_request_invalid(
+                "history snapshot filter does not match the request",
+            ));
+        }
+        if !snapshot_field_matches(entry.search.as_ref(), search) {
+            return Err(ChangesError::history_request_invalid(
+                "history snapshot search does not match the request",
+            ));
+        }
+        if !snapshot_field_matches(entry.path.as_ref(), path) {
+            return Err(ChangesError::history_request_invalid(
+                "history snapshot path does not match the request",
+            ));
         }
         let Some(offset) = entry.cursors.remove(cursor.as_str()) else {
             return Err(ChangesError::new(ChangesErrorKind::HistoryCursorInvalid));
@@ -378,6 +532,69 @@ impl HistoryService {
             entry.reached_limit,
         );
         Ok(page)
+    }
+
+    pub async fn request_commit_diff(
+        &self,
+        request: CommitDiffRequest,
+        cancellation: CancellationToken,
+    ) -> Result<HistoryCommitDiff, ChangesError> {
+        if cancellation.is_cancelled() {
+            return Err(ChangesError::cancelled());
+        }
+        let now = (self.clock)();
+        let (repository_path, parent_oid) = {
+            let mut state = self.lock_state();
+            cleanup_other_expired_locked(&mut state, now, request.snapshot_id.as_str());
+            let expired = match state.entries.get(request.snapshot_id.as_str()) {
+                Some(entry) => {
+                    now.saturating_duration_since(entry.last_accessed) >= HISTORY_SNAPSHOT_TTL
+                }
+                None => return Err(ChangesError::new(ChangesErrorKind::HistorySnapshotNotFound)),
+            };
+            if expired {
+                state.entries.remove(request.snapshot_id.as_str());
+                return Err(ChangesError::new(ChangesErrorKind::HistorySnapshotExpired));
+            }
+            let access_order = state.next_access_order();
+            let Some(entry) = state.entries.get_mut(request.snapshot_id.as_str()) else {
+                return Err(ChangesError::new(ChangesErrorKind::HistorySnapshotNotFound));
+            };
+            if entry.repository_path != request.repository_path {
+                return Err(ChangesError::history_request_invalid(
+                    "history snapshot does not belong to the requested repository",
+                ));
+            }
+            let Some(commit) = entry
+                .commits
+                .iter()
+                .find(|commit| commit.oid() == &request.commit_oid)
+            else {
+                return Err(ChangesError::history_request_invalid(
+                    "commit does not belong to the history snapshot",
+                ));
+            };
+            let parent_oid = commit.parents().first().cloned();
+            entry.last_accessed = now;
+            entry.access_order = access_order;
+            (entry.repository_path.clone(), parent_oid)
+        };
+
+        let files = self
+            .port
+            .read_commit_diff(
+                &repository_path,
+                parent_oid.as_ref(),
+                &request.commit_oid,
+                cancellation,
+            )
+            .await?;
+        Ok(HistoryCommitDiff::new(
+            request.snapshot_id,
+            request.commit_oid,
+            parent_oid,
+            files,
+        ))
     }
 
     fn generate_snapshot_id(&self) -> Result<HistorySnapshotId, ChangesError> {
@@ -447,6 +664,10 @@ fn cleanup_other_expired_locked(state: &mut SnapshotState, now: Instant, keep: &
     state.entries.retain(|id, entry| {
         id == keep || now.saturating_duration_since(entry.last_accessed) < HISTORY_SNAPSHOT_TTL
     });
+}
+
+fn snapshot_field_matches<T: PartialEq>(stored: Option<&T>, requested: Option<&T>) -> bool {
+    stored == requested
 }
 
 fn map_model_error(error: HistoryModelError) -> ChangesError {
@@ -564,6 +785,7 @@ mod tests {
             repository_path: &'a Path,
             tips: &'a [CommitOid],
             max_count: usize,
+            _path: Option<&'a RepoPath>,
             _cancellation: CancellationToken,
         ) -> BoxFuture<'a, Result<Vec<HistoryCommit>, ChangesError>> {
             self.commit_calls.lock().expect("lock").push((
@@ -579,6 +801,16 @@ mod tests {
                 .unwrap_or_default();
             let _ = self.cancel_during_commit;
             Box::pin(async move { Ok(next) })
+        }
+
+        fn read_commit_diff<'a>(
+            &'a self,
+            _repository_path: &'a Path,
+            _parent: Option<&'a CommitOid>,
+            _commit: &'a CommitOid,
+            _cancellation: CancellationToken,
+        ) -> BoxFuture<'a, Result<Vec<FileDiff>, ChangesError>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 
@@ -646,10 +878,22 @@ mod tests {
     }
 
     fn initial_request(repo: &str, filter: HistoryFilter, page_size: usize) -> HistoryRequest {
+        initial_request_with(repo, filter, page_size, None, None)
+    }
+
+    fn initial_request_with(
+        repo: &str,
+        filter: HistoryFilter,
+        page_size: usize,
+        search: Option<HistorySearchQuery>,
+        path: Option<RepoPath>,
+    ) -> HistoryRequest {
         HistoryRequest::Initial {
             repository_path: PathBuf::from(repo),
             filter,
             page_size,
+            search,
+            path,
         }
     }
 
@@ -660,13 +904,71 @@ mod tests {
         filter: Option<HistoryFilter>,
         page_size: usize,
     ) -> HistoryRequest {
+        page_request_with(repo, snapshot_id, cursor, filter, page_size, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn page_request_with(
+        repo: &str,
+        snapshot_id: &HistorySnapshotId,
+        cursor: &HistoryCursor,
+        filter: Option<HistoryFilter>,
+        page_size: usize,
+        search: Option<HistorySearchQuery>,
+        path: Option<RepoPath>,
+    ) -> HistoryRequest {
         HistoryRequest::Page {
             repository_path: PathBuf::from(repo),
             filter,
             page_size,
             snapshot_id: snapshot_id.clone(),
             cursor: cursor.clone(),
+            search,
+            path,
         }
+    }
+
+    fn search(value: &str) -> HistorySearchQuery {
+        HistorySearchQuery::parse(value).expect("search query")
+    }
+
+    fn repo_path(value: &str) -> RepoPath {
+        RepoPath::parse(value).expect("repo path")
+    }
+
+    async fn paginated_snapshot_with(
+        filter: HistoryFilter,
+        search_query: Option<HistorySearchQuery>,
+        path: Option<RepoPath>,
+    ) -> (HistoryService, HistorySnapshotId, HistoryCursor) {
+        let clock = ManualClock::new();
+        let tokens = TokenSequence::new();
+        let head = oid_index(1);
+        let refs = snapshot(Some(head.clone()), vec![branch("main", head.clone())]);
+        let commits = vec![
+            commit(oid_index(3), vec![oid_index(2)], "third"),
+            commit(oid_index(2), vec![oid_index(1)], "second"),
+            commit(oid_index(1), vec![], "first"),
+        ];
+        let (service, _port) =
+            service_with_snapshots(vec![refs.clone(), refs], vec![commits], &clock, &tokens);
+        let page = service
+            .request_page(
+                initial_request_with("C:/repo", filter, 2, search_query, path),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("initial snapshot");
+        assert_eq!(page.commits().len(), 2);
+        let cursor = page.next_cursor().expect("cursor").clone();
+        (service, page.snapshot_id().clone(), cursor)
+    }
+
+    fn assert_page_context_rejected(error: ChangesError) {
+        assert!(
+            matches!(error.kind(), ChangesErrorKind::HistoryRequestInvalid { .. }),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[tokio::test]
@@ -742,7 +1044,13 @@ mod tests {
 
         let consumed = service
             .request_page(
-                page_request("C:/repo", first.snapshot_id(), &cursor, None, 2),
+                page_request(
+                    "C:/repo",
+                    first.snapshot_id(),
+                    &cursor,
+                    Some(HistoryFilter::AllLocalRefs),
+                    2,
+                ),
                 CancellationToken::new(),
             )
             .await
@@ -884,7 +1192,13 @@ mod tests {
 
         let wrong_repo = service
             .request_page(
-                page_request("C:/other", &snapshot_id, &cursor, None, 2),
+                page_request(
+                    "C:/other",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                ),
                 CancellationToken::new(),
             )
             .await
@@ -913,7 +1227,13 @@ mod tests {
         // Failed boundary checks must not consume the cursor.
         let ok = service
             .request_page(
-                page_request("C:/repo", &snapshot_id, &cursor, None, 2),
+                page_request(
+                    "C:/repo",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                ),
                 CancellationToken::new(),
             )
             .await
@@ -933,7 +1253,13 @@ mod tests {
         let wrong_expired_cursor = HistoryCursor::parse(&format!("{:064x}", 4)).expect("cursor");
         let expired = service
             .request_page(
-                page_request("C:/repo", &snapshot_id, &wrong_expired_cursor, None, 2),
+                page_request(
+                    "C:/repo",
+                    &snapshot_id,
+                    &wrong_expired_cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                ),
                 CancellationToken::new(),
             )
             .await
@@ -978,7 +1304,13 @@ mod tests {
         let evicted_cursor = HistoryCursor::parse(&format!("{:064x}", 99)).expect("cursor");
         let missing = service
             .request_page(
-                page_request("C:/repo", &ids[0], &evicted_cursor, None, 10),
+                page_request(
+                    "C:/repo",
+                    &ids[0],
+                    &evicted_cursor,
+                    Some(HistoryFilter::Head),
+                    10,
+                ),
                 CancellationToken::new(),
             )
             .await
@@ -1025,7 +1357,13 @@ mod tests {
         while let Some(next) = cursor {
             let next_page = service
                 .request_page(
-                    page_request("C:/repo", page.snapshot_id(), &next, None, 200),
+                    page_request(
+                        "C:/repo",
+                        page.snapshot_id(),
+                        &next,
+                        Some(HistoryFilter::Head),
+                        200,
+                    ),
                     CancellationToken::new(),
                 )
                 .await
@@ -1103,5 +1441,268 @@ mod tests {
             map_model_error(HistoryModelError::RefNotFound).kind(),
             ChangesErrorKind::HistoryRefNotFound
         ));
+    }
+
+    #[test]
+    fn snapshot_option_field_matching_is_strict_for_filter_search_and_path() {
+        let filter_a = HistoryFilter::Head;
+        let filter_b = HistoryFilter::AllLocalRefs;
+        assert!(snapshot_field_matches::<HistoryFilter>(None, None));
+        assert!(snapshot_field_matches(Some(&filter_a), Some(&filter_a)));
+        assert!(!snapshot_field_matches(Some(&filter_a), None));
+        assert!(!snapshot_field_matches(None, Some(&filter_a)));
+        assert!(!snapshot_field_matches(Some(&filter_a), Some(&filter_b)));
+
+        let search_a = search("alice");
+        let search_b = search("bob");
+        assert!(snapshot_field_matches::<HistorySearchQuery>(None, None));
+        assert!(snapshot_field_matches(Some(&search_a), Some(&search_a)));
+        assert!(!snapshot_field_matches(Some(&search_a), None));
+        assert!(!snapshot_field_matches(None, Some(&search_a)));
+        assert!(!snapshot_field_matches(Some(&search_a), Some(&search_b)));
+
+        let path_a = repo_path("a.txt");
+        let path_b = repo_path("b.txt");
+        assert!(snapshot_field_matches::<RepoPath>(None, None));
+        assert!(snapshot_field_matches(Some(&path_a), Some(&path_a)));
+        assert!(!snapshot_field_matches(Some(&path_a), None));
+        assert!(!snapshot_field_matches(None, Some(&path_a)));
+        assert!(!snapshot_field_matches(Some(&path_a), Some(&path_b)));
+    }
+
+    #[tokio::test]
+    async fn page_request_strictly_matches_stored_filter() {
+        let (service, snapshot_id, cursor) =
+            paginated_snapshot_with(HistoryFilter::Head, None, None).await;
+
+        let omitted = service
+            .request_page(
+                page_request("C:/repo", &snapshot_id, &cursor, None, 2),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("omitted filter must not match stored Head");
+        assert_page_context_rejected(omitted);
+
+        let changed = service
+            .request_page(
+                page_request(
+                    "C:/repo",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::AllLocalRefs),
+                    2,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("different filter must be rejected");
+        assert_page_context_rejected(changed);
+
+        // Rejected context checks must not consume the cursor.
+        let accepted = service
+            .request_page(
+                page_request(
+                    "C:/repo",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("matching filter");
+        assert_eq!(accepted.commits().len(), 1);
+        assert!(!accepted.has_more());
+        assert!(accepted.next_cursor().is_none());
+    }
+
+    #[tokio::test]
+    async fn page_request_strictly_matches_stored_search_option() {
+        let (service, snapshot_id, cursor) =
+            paginated_snapshot_with(HistoryFilter::Head, Some(search("alice")), None).await;
+
+        let omitted = service
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    None,
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("omitted search must not match stored search");
+        assert_page_context_rejected(omitted);
+
+        let changed = service
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    Some(search("bob")),
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("different search must be rejected");
+        assert_page_context_rejected(changed);
+
+        let accepted = service
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    Some(search("alice")),
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("matching search");
+        assert_eq!(accepted.commits().len(), 1);
+        assert!(!accepted.has_more());
+
+        let (unfiltered, unfiltered_id, unfiltered_cursor) =
+            paginated_snapshot_with(HistoryFilter::Head, None, None).await;
+        let unexpected = unfiltered
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &unfiltered_id,
+                    &unfiltered_cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    Some(search("alice")),
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("search must not match stored None");
+        assert_page_context_rejected(unexpected);
+        let accepted_unfiltered = unfiltered
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &unfiltered_id,
+                    &unfiltered_cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    None,
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("None matches stored None");
+        assert_eq!(accepted_unfiltered.commits().len(), 1);
+        assert!(!accepted_unfiltered.has_more());
+    }
+
+    #[tokio::test]
+    async fn page_request_strictly_matches_stored_path_option() {
+        let (service, snapshot_id, cursor) =
+            paginated_snapshot_with(HistoryFilter::Head, None, Some(repo_path("a.txt"))).await;
+
+        let omitted = service
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    None,
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("omitted path must not match stored path");
+        assert_page_context_rejected(omitted);
+
+        let changed = service
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    None,
+                    Some(repo_path("b.txt")),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("different path must be rejected");
+        assert_page_context_rejected(changed);
+
+        let accepted = service
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &snapshot_id,
+                    &cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    None,
+                    Some(repo_path("a.txt")),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("matching path");
+        assert_eq!(accepted.commits().len(), 1);
+        assert!(!accepted.has_more());
+
+        let (unfiltered, unfiltered_id, unfiltered_cursor) =
+            paginated_snapshot_with(HistoryFilter::Head, None, None).await;
+        let unexpected = unfiltered
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &unfiltered_id,
+                    &unfiltered_cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    None,
+                    Some(repo_path("a.txt")),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("path must not match stored None");
+        assert_page_context_rejected(unexpected);
+        let accepted_unfiltered = unfiltered
+            .request_page(
+                page_request_with(
+                    "C:/repo",
+                    &unfiltered_id,
+                    &unfiltered_cursor,
+                    Some(HistoryFilter::Head),
+                    2,
+                    None,
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("None matches stored None");
+        assert_eq!(accepted_unfiltered.commits().len(), 1);
+        assert!(!accepted_unfiltered.has_more());
     }
 }

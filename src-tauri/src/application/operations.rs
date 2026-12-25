@@ -12,7 +12,9 @@ use crate::application::changes::{
 use crate::application::git_ports::{
     ChangesError, ChangesErrorKind, CleanupFailure, CleanupFailureKind,
 };
-use crate::application::history::{HistoryRequest, HistoryService};
+use crate::application::history::{
+    CommitDiffRequest, HistoryCommitDiff, HistoryRequest, HistoryService,
+};
 use crate::application::local_write::{
     LocalWriteError, LocalWriteService, PreflightResult, WriteOperationResult,
 };
@@ -81,6 +83,7 @@ pub enum OperationResult {
     FileDiff(FileDiff),
     Write(WriteOperationResult),
     History(HistoryPage),
+    CommitDiff(HistoryCommitDiff),
 }
 
 impl OperationResult {
@@ -123,6 +126,9 @@ impl OperationResult {
             }
             Self::History(page) => {
                 std::mem::size_of::<Self>().saturating_add(page.estimated_size())
+            }
+            Self::CommitDiff(diff) => {
+                std::mem::size_of::<Self>().saturating_add(diff.estimated_size())
             }
         }
     }
@@ -356,6 +362,7 @@ enum OperationRequest {
         message: Option<String>,
     },
     History(HistoryRequest),
+    CommitDiff(CommitDiffRequest),
 }
 
 /// Application-level single registry for asynchronous Git operations.
@@ -528,6 +535,19 @@ impl OperationRegistry {
         self.start_operation(OperationRequest::History(request))
     }
 
+    pub fn start_commit_diff(
+        self: &Arc<Self>,
+        request: CommitDiffRequest,
+    ) -> Result<StartedOperation, ChangesError> {
+        if self.history.is_none() {
+            return Err(ChangesError::internal(
+                "history operations are not configured",
+            ));
+        }
+        validate_repository_path(request.repository_path())?;
+        self.start_operation(OperationRequest::CommitDiff(request))
+    }
+
     fn start_write(
         self: &Arc<Self>,
         kind: crate::domain::local_write::LocalWriteKind,
@@ -688,6 +708,15 @@ impl OperationRegistry {
                             .request_page(request, inner_token)
                             .await
                             .map(OperationResult::History)
+                    }
+                    OperationRequest::CommitDiff(request) => {
+                        let history = history.ok_or_else(|| {
+                            ChangesError::internal("history operations are not configured")
+                        })?;
+                        history
+                            .request_commit_diff(request, inner_token)
+                            .await
+                            .map(OperationResult::CommitDiff)
                     }
                 }
             });

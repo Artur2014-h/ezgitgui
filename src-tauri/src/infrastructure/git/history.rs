@@ -6,10 +6,11 @@ use crate::application::git_ports::{
     ChangesError, ChangesErrorKind, CleanupFailure, CleanupFailureKind, GitHistoryPort,
 };
 use crate::application::ports::BoxFuture;
+use crate::domain::changes::{DiffScope, RepoPath};
 use crate::domain::history::{
     decode_history_text, parse_history_timestamp, CommitOid, HistoryCommit, HistoryModelError,
-    LocalRef, LocalRefKind, LocalRefsSnapshot, MAX_FULL_REF_BYTES, MAX_IDENTITY_BYTES,
-    MAX_SUBJECT_BYTES,
+    LocalRef, LocalRefKind, LocalRefsSnapshot, MAX_COMMIT_BODY_BYTES, MAX_FULL_REF_BYTES,
+    MAX_IDENTITY_BYTES, MAX_SUBJECT_BYTES,
 };
 
 use super::error::{CleanupError, GitError, GitErrorKind};
@@ -19,7 +20,7 @@ use super::path::RepositoryRoot;
 use super::runner::{GitRunner, RunOptions};
 
 /// Number of NUL-separated fields emitted by the fixed history log format.
-const LOG_FIELD_COUNT: usize = 9;
+const LOG_FIELD_COUNT: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryParseError {
@@ -185,8 +186,8 @@ pub fn parse_head_oid_output(output: &[u8]) -> Result<Option<CommitOid>, History
 }
 
 /// Strictly parses the fixed `git log -z` history output. Every record must
-/// have the exact nine fields; malformed output fails the whole page with no
-/// partial result.
+/// have the exact ten fields (including the bounded commit body); malformed
+/// output fails the whole page with no partial result.
 pub fn parse_history_log_output(output: &[u8]) -> Result<Vec<HistoryCommit>, HistoryParseError> {
     if output.is_empty() {
         return Ok(Vec::new());
@@ -233,6 +234,12 @@ pub fn parse_history_log_output(output: &[u8]) -> Result<Vec<HistoryCommit>, His
             .map_err(|error| HistoryParseError::new(record_index, error.to_string()))?;
         let subject =
             decode_text_field(record[8], MAX_SUBJECT_BYTES, record_index, "commit subject")?;
+        let body = decode_text_field(
+            record[9],
+            MAX_COMMIT_BODY_BYTES,
+            record_index,
+            "commit body",
+        )?;
 
         let commit = HistoryCommit::new(
             oid,
@@ -245,6 +252,7 @@ pub fn parse_history_log_output(output: &[u8]) -> Result<Vec<HistoryCommit>, His
             committer_timestamp,
             subject,
         )
+        .and_then(|commit| commit.with_body(body))
         .map_err(|error| HistoryParseError::new(record_index, error.to_string()))?;
         commits.push(commit);
     }
@@ -338,17 +346,48 @@ impl GitHistoryPort for CliGitHistoryAdapter {
         repository_path: &'a Path,
         tips: &'a [CommitOid],
         max_count: usize,
+        path: Option<&'a RepoPath>,
         cancellation: CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<HistoryCommit>, ChangesError>> {
         let repository_path = repository_path.to_path_buf();
         let tips = tips.to_vec();
+        let path = path.cloned();
         Box::pin(async move {
             if cancellation.is_cancelled() {
                 return Err(ChangesError::cancelled());
             }
             let run_token = cancellation.clone();
             let result = tokio::task::spawn_blocking(move || {
-                read_commits_blocking(&repository_path, &tips, max_count, &run_token)
+                read_commits_blocking(
+                    &repository_path,
+                    &tips,
+                    max_count,
+                    path.as_ref(),
+                    &run_token,
+                )
+            })
+            .await;
+            finish_async_result(result, &cancellation)
+        })
+    }
+
+    fn read_commit_diff<'a>(
+        &'a self,
+        repository_path: &'a Path,
+        parent: Option<&'a CommitOid>,
+        commit: &'a CommitOid,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<crate::domain::changes::FileDiff>, ChangesError>> {
+        let repository_path = repository_path.to_path_buf();
+        let parent = parent.cloned();
+        let commit = commit.clone();
+        Box::pin(async move {
+            if cancellation.is_cancelled() {
+                return Err(ChangesError::cancelled());
+            }
+            let run_token = cancellation.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                read_commit_diff_blocking(&repository_path, parent.as_ref(), &commit, &run_token)
             })
             .await;
             finish_async_result(result, &cancellation)
@@ -443,6 +482,7 @@ fn read_commits_blocking(
     repository_path: &Path,
     tips: &[CommitOid],
     max_count: usize,
+    path: Option<&RepoPath>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<HistoryCommit>, ChangesError> {
     if cancellation.is_cancelled() {
@@ -454,23 +494,49 @@ fn read_commits_blocking(
         ));
     }
     let repository = RepositoryRoot::new(repository_path).map_err(map_history_git_error)?;
-    let command = GitCommand::local_history_log(&repository, tips, max_count)
+    let command = GitCommand::local_history_log(&repository, tips, max_count, path)
         .map_err(map_history_git_error)?;
     let options = RunOptions::new()
         .with_stdout_limit(DIFF_STDOUT_LIMIT)
         .with_cancellation(cancellation.clone());
     let output = GitRunner::run(&command, &options).map_err(map_history_git_error)?;
     let commits = parse_history_log_output(&output.stdout).map_err(map_parse_error)?;
-    if commits.is_empty() {
-        return Err(ChangesError::new(ChangesErrorKind::HistoryParse {
-            record_index: 0,
-            reason: "history log returned no commits for validated tips".to_owned(),
-        }));
-    }
     if cancellation.is_cancelled() {
         return Err(ChangesError::cancelled());
     }
     Ok(commits)
+}
+
+fn read_commit_diff_blocking(
+    repository_path: &Path,
+    parent: Option<&CommitOid>,
+    commit: &CommitOid,
+    cancellation: &CancellationToken,
+) -> Result<Vec<crate::domain::changes::FileDiff>, ChangesError> {
+    if cancellation.is_cancelled() {
+        return Err(ChangesError::cancelled());
+    }
+    let repository = RepositoryRoot::new(repository_path).map_err(map_history_git_error)?;
+    let command = GitCommand::local_commit_diff(&repository, parent, commit)
+        .map_err(map_history_git_error)?;
+    let options = RunOptions::new()
+        .with_stdout_limit(DIFF_STDOUT_LIMIT)
+        .with_cancellation(cancellation.clone());
+    let output = GitRunner::run(&command, &options).map_err(map_history_git_error)?;
+    let parsed = super::diff::parse_diff(&output.stdout, DiffScope::Unstaged)
+        .map_err(map_commit_diff_parse_error)?;
+    if cancellation.is_cancelled() {
+        return Err(ChangesError::cancelled());
+    }
+    Ok(parsed.into_files())
+}
+
+fn map_commit_diff_parse_error(error: super::diff::DiffParseError) -> ChangesError {
+    ChangesError::new(ChangesErrorKind::DiffParse {
+        line: error.line(),
+        file_index: error.file_index(),
+        reason: error.kind().to_string(),
+    })
 }
 
 fn is_expected_nonzero(error: &GitError) -> bool {
@@ -651,6 +717,7 @@ mod tests {
             "alice@example.com",
             "1700000001",
             "second subject",
+            "second body\n\ndetails",
         ]));
         output.extend(record(&[
             &c1,
@@ -662,6 +729,7 @@ mod tests {
             "bob@example.com",
             "1700000002",
             "first",
+            "",
         ]));
         output.extend(record(&[
             &c3,
@@ -673,13 +741,16 @@ mod tests {
             "alice@example.com",
             "5",
             "",
+            "",
         ]));
         let commits = parse_history_log_output(&output).expect("log");
         assert_eq!(commits.len(), 3);
         assert_eq!(commits[0].oid().as_str(), c2);
         assert_eq!(commits[0].parents().len(), 1);
+        assert_eq!(commits[0].body(), "second body\n\ndetails");
         assert_eq!(commits[1].parents().len(), 0);
         assert_eq!(commits[1].author_name(), "");
+        assert_eq!(commits[1].body(), "");
         assert_eq!(commits[2].parents().len(), 2);
         assert_eq!(commits[2].author_timestamp(), -5);
         assert_eq!(commits[2].subject(), "");
@@ -706,32 +777,40 @@ mod tests {
         output.push(0);
         output.extend_from_slice(b"sub");
         output.push(0);
+        output.extend_from_slice(b"bo\xffdy");
+        output.push(0);
         let commits = parse_history_log_output(&output).expect("lossy decode");
         assert_eq!(commits[0].author_name(), "Al\u{fffd}ce");
+        assert_eq!(commits[0].body(), "bo\u{fffd}dy");
 
         let over_subject = format!(
-            "{c}\0\0A\0a@b\01\0A\0a@b\02\0{}\0",
+            "{c}\0\0A\0a@b\01\0A\0a@b\02\0{}\0\0",
             "s".repeat(MAX_SUBJECT_BYTES + 1)
         );
         assert!(parse_history_log_output(over_subject.as_bytes()).is_err());
+        let over_body = format!(
+            "{c}\0\0A\0a@b\01\0A\0a@b\02\0subject\0{}\0",
+            "b".repeat(MAX_COMMIT_BODY_BYTES + 1)
+        );
+        assert!(parse_history_log_output(over_body.as_bytes()).is_err());
 
-        let missing_nul = format!("{c}\0\0A\0a@b\01\0A\0a@b\02\0subject");
+        let missing_nul = format!("{c}\0\0A\0a@b\01\0A\0a@b\02\0subject\0body");
         assert!(parse_history_log_output(missing_nul.as_bytes()).is_err());
         assert!(parse_history_log_output(b"\0").is_err());
-        let extra_fields = format!("{c}\0\0A\0a@b\01\0A\0a@b\02\0subject\0extra\0");
+        let extra_fields = format!("{c}\0\0A\0a@b\01\0A\0a@b\02\0subject\0body\0extra\0");
         assert!(parse_history_log_output(extra_fields.as_bytes()).is_err());
 
         let bad_parent = format!(
-            "{c}\0{a}\0A\0a@b\01\0A\0a@b\02\0subject\0",
+            "{c}\0{a}\0A\0a@b\01\0A\0a@b\02\0subject\0\0",
             a = oid('b', 64)
         );
         assert!(parse_history_log_output(bad_parent.as_bytes()).is_err());
         let double_space = format!(
-            "{c}\0{a} 0\0A\0a@b\01\0A\0a@b\02\0subject\0",
+            "{c}\0{a} 0\0A\0a@b\01\0A\0a@b\02\0subject\0\0",
             a = oid('b', 40)
         );
         assert!(parse_history_log_output(double_space.as_bytes()).is_err());
-        let bad_timestamp = format!("{c}\0\0A\0a@b\0+1\0A\0a@b\02\0subject\0");
+        let bad_timestamp = format!("{c}\0\0A\0a@b\0+1\0A\0a@b\02\0subject\0\0");
         assert!(parse_history_log_output(bad_timestamp.as_bytes()).is_err());
     }
 
@@ -741,8 +820,8 @@ mod tests {
         token.cancel();
         let error = read_refs_blocking(Path::new("missing"), &token).expect_err("cancelled");
         assert!(error.is_cancelled());
-        let error =
-            read_commits_blocking(Path::new("missing"), &[], 10, &token).expect_err("cancelled");
+        let error = read_commits_blocking(Path::new("missing"), &[], 10, None, &token)
+            .expect_err("cancelled");
         assert!(error.is_cancelled());
     }
 }

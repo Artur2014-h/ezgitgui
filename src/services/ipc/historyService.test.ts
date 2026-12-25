@@ -7,7 +7,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 import { invoke } from '@tauri-apps/api/core';
 
 import { getGitOperation } from './changesService';
-import { startGitHistory } from './historyService';
+import { startGitCommitDiff, startGitHistory } from './historyService';
 import type { HistoryPageDto } from '../../types/ipc';
 
 const mockedInvoke = vi.mocked(invoke);
@@ -36,6 +36,7 @@ const page: HistoryPageDto = {
       committerEmail: 'alice@example.com',
       committerTimestamp: 1700000001,
       subject: 'Initial commit',
+      body: '',
     },
   ],
   nextCursor: 'b'.repeat(64),
@@ -59,6 +60,8 @@ describe('History IPC service', () => {
         pageSize: null,
         snapshotId: null,
         cursor: null,
+        search: null,
+        path: null,
       },
     });
   });
@@ -79,6 +82,8 @@ describe('History IPC service', () => {
         pageSize: 50,
         snapshotId: 'a'.repeat(64),
         cursor: 'b'.repeat(64),
+        search: null,
+        path: null,
       },
     });
   });
@@ -90,6 +95,23 @@ describe('History IPC service', () => {
     ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   });
 
+  it('starts a snapshot-scoped commit diff with only safe typed identifiers', async () => {
+    mockedInvoke.mockResolvedValue({ operationId: '11', state: 'running' });
+    const response = await startGitCommitDiff({
+      repositoryPath: 'C:/repo',
+      snapshotId: 'a'.repeat(64),
+      commitOid: 'b'.repeat(40),
+    });
+    expect(response.operationId).toBe('11');
+    expect(mockedInvoke).toHaveBeenCalledWith('git_start_commit_diff', {
+      request: {
+        repositoryPath: 'C:/repo',
+        snapshotId: 'a'.repeat(64),
+        commitOid: 'b'.repeat(40),
+      },
+    });
+  });
+
   it('validates the required nullable historyResult in operation responses', async () => {
     mockedInvoke.mockResolvedValue({
       operationId: '9',
@@ -99,6 +121,7 @@ describe('History IPC service', () => {
       fileDiff: null,
       writeResult: null,
       historyResult: page,
+      commitDiffResult: null,
       error: null,
     });
     const response = await getGitOperation('9');
@@ -127,6 +150,7 @@ describe('History IPC service', () => {
       fileDiff: null,
       writeResult: null,
       historyResult: { ...page, commits: 'invalid' },
+      commitDiffResult: null,
       error: null,
     });
     await expect(getGitOperation('9')).rejects.toMatchObject({

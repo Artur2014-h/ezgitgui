@@ -1,6 +1,6 @@
 # ezgitgui — Progress
 
-> Примечание: разделы ниже по этапам являются историческими снимками на момент выполнения соответствующего этапа (включая старые счётчики тестов и временные статусы). Актуальное состояние и последние проверки — в последнем разделе `Stage 5.3 — Read-Only Commit Graph & History Foundation` ниже и в `PROJECT_CONTEXT.md`; исторические счётчики не переписывались.
+> Примечание: разделы ниже по этапам являются историческими снимками на момент выполнения соответствующего этапа (включая старые счётчики тестов и временные статусы). Актуальное состояние и последние проверки — в последнем разделе `Stage 5 Closure Remediation — AUD-01–AUD-04` ниже и в `PROJECT_CONTEXT.md`; исторические счётчики не переписывались.
 
 ## Stage 0 — Architecture Reconciliation — Completed (Stage 0–1 scope)
 
@@ -1067,3 +1067,94 @@ Stage 4.7 — Git Changes Frontend Performance Optimization (разрешённ�
 - **Фактические проверки:** `cargo fmt --all -- --check` — passed; `cargo check --all-targets --features test-support` — passed; `cargo check --all-targets` — passed; `cargo test --features test-support` — passed: **394 unit + 21 integration** (git_changes 10, git_history 2, git_infrastructure 2, git_operations 2, single_instance 5) + 0 doc-tests, 0 failed; `cargo clippy --all-targets --all-features -- -D warnings` — passed; `cargo clippy --all-targets -- -D warnings` — passed; `cargo build` — passed; `npm run typecheck` — passed; `npm run lint` — passed; `npm test -- --run` — passed: **23 files / 164 tests**, 0 failed; `npm run build` — passed; `git diff --check` / `git diff --cached --check` / `git show --check HEAD` — проверены (см. итоговый отчёт).
 - **Сохранённые границы:** Stage 5.2.8 `READY WITH RESTRICTIONS` сохраняется; Discard не реализован; Stage All/Unstage All, hunk staging, Fetch/Pull/Push, checkout/merge/rebase/reset/revert/cherry-pick/stash, commit diff/patch, history/path search, Repository Manager, GitHub API/auth, Recovery Journal/SQLite schema changes/migration v4, новые mutating Git операции и Stage 5.4 не добавлялись. Реальные пользовательские данные/БД/journal не изменялись; runtime smoke (если выполнялся) — только isolated temp `LOCALAPPDATA`/disposable repo.
 - **UNVERIFIED:** реальная визуальная GUI-проверка History tab/graph/virtualization на Windows desktop/WebView2, реальный Tauri dev/release GUI smoke, production performance на больших репозиториях (замеры не проводились как production benchmark), полный `npm run tauri build`/release smoke и существующий единый Windows runtime checklist Stage 5.1/5.2 остаются `UNVERIFIED` до отдельной Windows runtime validation.
+
+---
+
+## Stage 5.4 — History Read-Only Extensions (WP-0–WP-13) — Completed implementation scope
+
+**Статус:** реализованы read-only расширения History: bounded commit body/details, bounded search, validated path history и snapshot-scoped read-only commit diff, а также read-only graph navigation/selection consistency. `IPC_PROTOCOL_VERSION = 4`; `git_start_commit_diff`, `GetOperationResponse.commitDiffResult`, `StartGitHistoryRequest.search/path`, `HistoryCommitDto.body`, generated ts-rs bindings. Mutating graph actions, Discard, Repository Manager, remote/GitHub, Recovery/DB/migration/trigger changes и Stage 6+ не добавлялись. Никаких commit/push/tag/destructive Git-команд не выполнялось.
+
+- **WP-0/1 closure + edge hardening:** `HistoryCommit` body max 16 KiB strict parser/log format; `HistorySearchQuery` max 256 bytes in-memory metadata search; `RepoPath` validated path with literal `git log -- <path>` (no follow/magic); SHA-1/SHA-256, tags, unborn, linked worktree, cursor/snapshot TTL/LRU, stale refs, duplicate OIDs, event/reconcile race, StrictMode, selection reset, localization/accessibility maintained. Real integration test `history_search_path_body_and_commit_diff_are_bounded_and_read_only` added.
+- **WP-7/8/9/10:** `HistoryService::request_commit_diff` validates snapshot/repository/commit membership and first-parent/root semantics; `GitCommand::local_commit_diff` fixed `git diff-tree --no-commit-id --root -p -r --find-renames --no-ext-diff --no-textconv --no-color --unified=3` with validated OIDs and `--`; existing `parse_diff`/2 MiB/100k/timeout/cancellation reused. Frontend `useCommitDiff`, `CommitDiffPanel`, `CommitDetails` body, toolbar search/path forms, selectionKey search/path; no mutating actions.
+- **WP-11:** Discard stays deferred; TOCTOU/overwrite, external writer, symlink/reparse, partial-failure and recovery-evidence limitations documented; no `git restore --worktree` implementation or placeholder.
+- **WP-12/13:** Repository Manager remains outside Stage 5; manual recovery remains explicit-action/fail-closed/no-replay. **Фактические проверки:** `cargo fmt --all -- --check` — passed; `cargo check --all-targets --features test-support` — passed; `cargo check --all-targets` — passed; `cargo build` — passed; `cargo test --features test-support` — passed: **397 unit + 22 integration** (git_changes 10, git_history 3, git_infrastructure 2, git_operations 2, single_instance 5) + 0 doc-tests, 0 failed; `cargo clippy --all-targets --all-features -- -D warnings` — passed; `cargo clippy --all-targets -- -D warnings` — passed; `npm run typecheck` — passed; `npm run lint` — passed; `npm test -- --run` — passed: **25 files / 195 tests**, 0 failed; `npm run build` — passed; `git diff --check` / `git diff --cached --check` — проверены. Runtime limitations below remain `UNVERIFIED`.
+
+### Stage 5.4 runtime / release limitations (UNVERIFIED)
+
+- Real visual Tauri/WebView2 History runtime smoke (body/search/path/commit diff/graph virtualization/EN-RU/console windows) — `UNVERIFIED` (no GUI/WebView2 session executed in this Build).
+- Stage 5.2 restrictions: real Job Object crash/restart, `KILL_ON_JOB_CLOSE`, fallback `AssignProcessToJobObject`, shutdown fence under real unconfirmed write, GPG/SSH/GCM/hooks runtime, clean-VM installer/upgrade/uninstall, WebView2 provisioning, power loss/kernel crash, real unresolved recovery journal startup and manual recovery UI — `UNVERIFIED`/`NOT VERIFIED` (no Windows VM/clean desktop/isolated credentials available in this Build).
+- Production performance benchmark on large repositories — not performed; max 2000 commits enforced by existing bounded snapshot tests.
+
+---
+
+## Stage 5.4.1 — Bugfix & Hardening (F-01–F-04) — Completed implementation scope
+
+**Статус:** подтверждённые замечания аудита Stage 5.4 устранены в пределах read-only scope. IPC protocol остаётся `4`; новые команды/операции/миграции не добавлялись. Stage 5 Final Closure и Stage 6+ не выполнялись; Discard остаётся deferred/NOT IMPLEMENTED; commit/push/tag не выполнялись; пользовательские изменения рабочего дерева сохранены.
+
+- **F-01 — Empty Path History:** в `src-tauri/src/infrastructure/git/history.rs` (`read_commits_blocking`) удалена ошибочная конвертация успешного пустого `git log` stdout в `HistoryParse`; strict parser по-прежнему обрабатывает пустой вывод как пустой `Vec<HistoryCommit>`, а non-empty malformed/oversized output отклоняется. Валидный `RepoPath` без совпадений возвращает корректную пустую snapshot/page (`hasMore=false`, `nextCursor=null`, `reachedLimit=false`), не `GIT_OUTPUT_INVALID`. Добавлены integration tests `path_history_accepts_empty_and_matching_results_without_mutating_repository` и `strict_history_log_parser_rejects_malformed_nonempty_output`, существующий unborn test сохранён; strict parser unit tests и timeout/cancellation/stdout limits не ослаблены.
+- **F-02 — Strict Snapshot Option Matching:** в `src-tauri/src/application/history.rs` (`page_from_snapshot`) filter/search/path сравниваются строго через `snapshot_field_matches` как `Option` (presence + value). `None` не соответствует `Some`; для filter сохранённое значение всегда каноническое (`Some(Head)` by default), поэтому page-запрос без filter отклоняется. Mismatch возвращает `HISTORY_REQUEST_INVALID` до потребления cursor; repository/snapshot/cursor/page-size validation не изменены. Добавлены unit tests `snapshot_option_field_matching_is_strict_for_filter_search_and_path` (все сочетания Option) и сервисные `page_request_strictly_matches_stored_filter`, `page_request_strictly_matches_stored_search_option`, `page_request_strictly_matches_stored_path_option`; существующая пагинация обновлена на явный filter и проходит.
+- **F-03 — History Error Mapping Tests:** в `src-tauri/src/application/git_ports.rs` тест `maps_all_public_git_and_operation_error_codes` дополнен явными проверками всех новых History variants (`HistoryRequestInvalid`, `HistoryOutputTooLarge`, `HistoryParse`, `HistorySnapshotNotFound`, `HistorySnapshotExpired`, `HistoryCursorInvalid`, `HistorySnapshotStale`, `HistoryRefNotFound`, `HistoryTooManyRefs`): точные code/category/message/retryable, отсутствие secrets/paths/stderr/details и отсутствие коллапса в `INTERNAL_ERROR`. Реализация маппинга не требовала изменения семантики.
+- **F-04 — Documentation Synchronization:** синхронизированы `ARCHITECTURE.md`, `README.md`, `PROJECT_CONTEXT.md`, `PROGRESS.md`, `ROADMAP.md`, `CHANGELOG.md`, `AGENTS.md`, `docs/ipc-contracts.md`, `docs/security.md`, `docs/error-codes.md`, `docs/release.md`: убрано утверждение о Stage 5.3 как последнем завершённом этапе, отражены Stage 5.4/5.4.1, Discard помечен deferred/NOT IMPLEMENTED, исторические отчёты сохранены, старые statuses Stage 5.2 `not started` явно обозначены как исторические, runtime verification не заявляется выполненной, Stage 5 не объявлен production-ready, UNVERIFIED checklist сохранён.
+- **`docs/ipc-contracts.md` / `docs/error-codes.md`:** page requests require exact stored filter/search/path context; omitted search/path matches only snapshots captured without them; empty valid path history returns empty page; malformed non-empty output still maps to `GIT_OUTPUT_INVALID`.
+- **Границы:** `HistoryService` не использует `RecoveryService`, `DurableLauncher`, Database Actor/write API; `OperationRegistry` остаётся единственным limiter/admission gate; `single_instance.rs`, Recovery Journal semantics, Database Actor invariants, SQLite migrations v1–v3/triggers и canonical DB/WAL/SHM/backup не изменялись; автоматических replay/retry/resolve/orphan kill нет.
+
+### Stage 5.4.1 final automated checks
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo check --all-targets --features test-support` — passed.
+- `cargo check --all-targets` — passed.
+- `cargo test --features test-support` — passed: **401 unit + 24 integration** (`git_changes` 10, `git_history` 5, `git_infrastructure` 2, `git_operations` 2, `single_instance` 5) + 0 doc-tests, 0 failed.
+- `cargo clippy --all-targets --all-features -- -D warnings` — passed.
+- `cargo clippy --all-targets -- -D warnings` — passed.
+- `cargo build` — passed.
+- `npm run typecheck` — passed.
+- `npm run lint` — passed.
+- `npm test -- --run` — passed: **25 files / 195 tests**, 0 failed.
+- `npm run build` — passed.
+- `git diff --check` / `git diff --cached --check` / `git show --check HEAD` — passed (exit code 0; `git diff --check` may emit LF→CRLF warnings only).
+
+### Stage 5.4.1 remaining UNVERIFIED (unchanged)
+
+- Реальная визуальная Windows/Tauri/WebView2 History GUI-проверка (body/search/path/commit diff, EN/RU, console windows) — `UNVERIFIED`.
+- Stage 5.1/5.2 Windows VM runtime: real Job Object crash/restart, `KILL_ON_JOB_CLOSE`, fallback `AssignProcessToJobObject`, shutdown fence under real unconfirmed write, GPG/SSH/GCM/hooks/signing runtime, clean-VM installer/upgrade/uninstall, WebView2 provisioning, power loss/kernel crash, real unresolved recovery journal startup/manual recovery UI — `UNVERIFIED`/`NOT VERIFIED`.
+- Production performance benchmark on large repositories — not performed.
+- Stage 5 Final Closure, Stage 6+, remote/GitHub, Repository Manager, mutating graph actions, full Recovery UI/first-run state machine и Discard — не выполнялись/не реализованы.
+
+---
+
+## Stage 5 Closure Remediation — AUD-01–AUD-04
+
+**Статус:** устранены четыре замечания независимого Stage 5 Final Closure Audit в разрешённом scope. Исторические Completion Reports не переписывались; новые команды/операции, изменения Recovery/Database/миграций/DTO/IPC protocol не вносились; commit/push/tag не выполнялись; Stage 6 не начат.
+
+### AUD-01 — Design-freeze traceability
+
+- Созданы самостоятельные traceability-документы:
+  - [`docs/stage-5.0-final-architecture-contracts-freeze.md`](docs/stage-5.0-final-architecture-contracts-freeze.md)
+  - [`docs/stage-5.2-architecture-contracts-design.md`](docs/stage-5.2-architecture-contracts-design.md)
+- Документы разделяют `USER-APPROVED`, `DOCUMENTED`, `IMPLEMENTED` и `NOT TRACEABLE`, фиксируют только подтверждённые решения/контракты и явно отмечают, что отдельные исторические approval/freeze-артефакты Stage 5.0/5.2 и Hardening Design Addendum в репозитории отсутствуют (`NOT TRACEABLE`). Позднейшая реализация не представлена как предварительное утверждение; фиктивные ADR не создавались; `docs/adr/` отсутствует.
+- Обновлены ссылки и фактический статус в `ARCHITECTURE.md` (раздел «Stage 5 design-freeze traceability»), `PROJECT_CONTEXT.md` и `PROGRESS.md`.
+- Stage 5.2 зафиксирован с историческим `IPC_PROTOCOL_VERSION = 2` (текущий глобальный protocol — `4`), Discard 5.2.3 — deferred/NOT IMPLEMENTED, `TransactionBehavior` policy — Open, runtime — `UNVERIFIED`.
+
+### AUD-02 — README IPC protocol
+
+- `README.md`: заголовок раздела Stage 5.2 и текст о write commands обновлены: команды были введены в IPC protocol version 2, текущая глобальная версия — `4`; историческое описание Stage 5.2 отделено от актуальной версии.
+- Подтверждение: `src-tauri/src/application/app_info.rs` содержит `IPC_PROTOCOL_VERSION = 4`; остальные активные упоминания в `README.md` соответствуют protocol 4 или явно историческим этапам (v2/v3).
+
+### AUD-03 — History parser comment
+
+- `src-tauri/src/infrastructure/git/history.rs` (`parse_history_log_output` comment): «exact nine fields» заменено на «exact ten fields (including the bounded commit body)». Parser logic, `LOG_FIELD_COUNT = 10`, формат Git output, лимиты и тесты не изменялись.
+
+### AUD-04 — HEAD badge in CommitDetails
+
+- `src/features/history/CommitDetails.tsx`: `HEAD` badge теперь рендерится независимо от наличия local refs внутри `styles.detailsRefs`; `No local refs at this commit` отображается при отсутствии refs; branch/tag badges сохранены; дублирование HEAD badge отсутствует. History DTO, snapshot semantics, backend и i18n keys не изменялись.
+- Добавлен `src/features/history/CommitDetails.test.tsx` с четырьмя сценариями: HEAD + local refs; detached HEAD без local refs (HEAD badge + no-refs notice); non-HEAD без local refs (нет HEAD badge, есть no-refs notice); non-HEAD с local refs (нет HEAD badge, есть branch badge). Все сценарии проходят.
+
+### AUD remediation checks
+
+- `npm run typecheck` — exit 0.
+- `npm run lint` — exit 0.
+- `npm test -- --run` — exit 0; **26 test files / 199 tests passed**.
+- `npm run build` — exit 0.
+- `cargo fmt --all -- --check` — exit 0.
+- `git diff --check` / `git diff --cached --check` — exit 0.
+- Полный Rust test/build/clippy gate не перезапускался: Rust source change ограничен комментарием; Stage 5.4.1 полный Rust gate остаётся историческим зафиксированным результатом (401 unit + 24 integration). Runtime-проверки не выполнялись и остаются `UNVERIFIED`.

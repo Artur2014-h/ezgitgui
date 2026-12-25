@@ -12,6 +12,8 @@ pub const MAX_LOCAL_REFS: usize = 512;
 pub const MAX_COMMIT_PARENTS: usize = 64;
 pub const MAX_IDENTITY_BYTES: usize = 512;
 pub const MAX_SUBJECT_BYTES: usize = 1024;
+pub const MAX_COMMIT_BODY_BYTES: usize = 16 * 1024;
+pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
 pub const MAX_FULL_REF_BYTES: usize = 512;
 pub const MAX_SHORT_REF_BYTES: usize = 256;
 
@@ -28,6 +30,8 @@ pub enum HistoryModelError {
     InvalidIdentityName,
     InvalidIdentityEmail,
     InvalidSubject,
+    InvalidCommitBody,
+    InvalidSearchQuery,
     InvalidTimestamp,
     InvalidRefName,
     InvalidRefKind,
@@ -55,6 +59,8 @@ impl fmt::Display for HistoryModelError {
             Self::InvalidIdentityName => formatter.write_str("commit identity name is invalid"),
             Self::InvalidIdentityEmail => formatter.write_str("commit identity email is invalid"),
             Self::InvalidSubject => formatter.write_str("commit subject is invalid"),
+            Self::InvalidCommitBody => formatter.write_str("commit body is invalid"),
+            Self::InvalidSearchQuery => formatter.write_str("history search query is invalid"),
             Self::InvalidTimestamp => formatter.write_str("commit timestamp is invalid"),
             Self::InvalidRefName => formatter.write_str("local ref name is invalid"),
             Self::InvalidRefKind => formatter.write_str("local ref kind is invalid"),
@@ -427,8 +433,46 @@ impl LocalRefsSnapshot {
     }
 }
 
-/// Commit metadata exposed to History UI. Body/diff/patch data is intentionally
-/// absent.
+/// Validated, bounded, case-insensitive search query over commit metadata.
+/// Matching is performed only in backend memory; the query is never passed to
+/// Git as an argument, option, format string or pathspec.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HistorySearchQuery(String);
+
+impl HistorySearchQuery {
+    pub fn parse(value: &str) -> Result<Self, HistoryModelError> {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_SEARCH_QUERY_BYTES
+            || trimmed.contains('\0')
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(HistoryModelError::InvalidSearchQuery);
+        }
+        Ok(Self(trimmed.to_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn matches(&self, commit: &HistoryCommit) -> bool {
+        let query = self.0.as_str();
+        [
+            commit.subject(),
+            commit.body(),
+            commit.author_name(),
+            commit.author_email(),
+            commit.committer_name(),
+            commit.committer_email(),
+        ]
+        .iter()
+        .any(|field| field.to_lowercase().contains(query))
+    }
+}
+
+/// Commit metadata exposed to History UI with a bounded body. Diff/patch data
+/// is intentionally absent from this model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryCommit {
     oid: CommitOid,
@@ -440,6 +484,7 @@ pub struct HistoryCommit {
     committer_email: String,
     committer_timestamp: i64,
     subject: String,
+    body: String,
 }
 
 impl HistoryCommit {
@@ -500,7 +545,19 @@ impl HistoryCommit {
             committer_email,
             committer_timestamp,
             subject,
+            body: String::new(),
         })
+    }
+
+    pub fn with_body(mut self, body: impl Into<String>) -> Result<Self, HistoryModelError> {
+        let body = body.into();
+        validate_history_text(
+            &body,
+            MAX_COMMIT_BODY_BYTES,
+            HistoryModelError::InvalidCommitBody,
+        )?;
+        self.body = body;
+        Ok(self)
     }
 
     pub fn oid(&self) -> &CommitOid {
@@ -537,6 +594,10 @@ impl HistoryCommit {
 
     pub fn subject(&self) -> &str {
         &self.subject
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
     }
 }
 
@@ -699,7 +760,8 @@ impl HistoryPage {
                 .saturating_add(commit.author_email.len())
                 .saturating_add(commit.committer_name.len())
                 .saturating_add(commit.committer_email.len())
-                .saturating_add(commit.subject.len());
+                .saturating_add(commit.subject.len())
+                .saturating_add(commit.body.len());
         }
         size
     }

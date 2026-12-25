@@ -74,6 +74,7 @@ describe('WriteActionsPanel', () => {
       fileDiff: null,
       writeResult: null,
       historyResult: null,
+      commitDiffResult: null,
       error: null,
     });
   });

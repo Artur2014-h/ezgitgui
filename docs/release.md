@@ -2,6 +2,8 @@
 
 This document describes the **verified mechanics** of the current Windows/Tauri build and the remaining release decisions that are still **Open**. It does not by itself establish production readiness.
 
+> Current implementation status: Stage 5.4 (History read-only extensions, IPC protocol `4`) and Stage 5.4.1 (F-01–F-04 bugfix/hardening) are implemented within the read-only scope. Stage 5 Final Closure is not performed, Stage 5 is not production-ready, Discard remains deferred/NOT IMPLEMENTED, and real Tauri/WebView2/clean-VM runtime checks remain `UNVERIFIED`. Sections below describing earlier stages are historical snapshots; see `PROGRESS.md` for the latest checks and unified `UNVERIFIED` checklist.
+
 ## 1. Scope and release decisions
 
 Current application metadata comes from `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`:
@@ -103,11 +105,11 @@ Each bootstrap line contains `error_code=...` (`STARTUP_PATHS_FAILED`, `STARTUP_
 
 ## 7. Release verification status
 
-Stage 5.1 Hardening H1–H5 actual verification (2026-12-23):
+Historical Stage 5.1 Hardening H1–H5 actual verification (2026-12-23):
 
 - Rust only (backend-only hardening; frontend not modified): `cargo fmt --check`, `cargo check --all-targets --features test-support`, `cargo test --features test-support` (**300 unit + 19 integration**), `cargo clippy --all-targets --all-features -- -D warnings`, `cargo clippy --all-targets -- -D warnings` — passed. Frontend checks, Tauri/release build and release smoke were not rerun in H1–H5; current runtime/UNVERIFIED checklist is in `PROGRESS.md`.
 - `NOT RUN`/`UNVERIFIED` in this hardening pass: frontend typecheck/lint/test/build, `npm run tauri build`, release runtime smoke, real crash/restart Job recovery, `KILL_ON_JOB_CLOSE` at abnormal application termination, minimum supported Windows version, fallback `AssignProcessToJobObject` failure path, real Tauri startup with unresolved recovery journal, GCM runtime, browser authentication runtime, hooks runtime, signing runtime, power loss, and kernel crash. Rust unit/integration checks and observation of `PROC_THREAD_ATTRIBUTE_JOB_LIST` only on the current Windows environment are not proof of real crash recovery or of behavior on all supported Windows versions. See the unified Stage 5.1 checklist and Open decisions in `PROGRESS.md`.
-- Integration status: Stage 5.1 H1–H5 is infrastructure hardening only; `DurableLauncher`/`RecoveryService::begin_durable_launch` admission/launch API is not connected to production IPC/write/remote commands and Stage 5.2 has not started. Automatic orphan Job termination at startup remains **OPEN** (current startup policy: bounded inspection, confirmation only with sufficient evidence, otherwise blocked/Unknown; no automatic kill); manual resolution for ambiguous Push/Pull/AliveOutsideJob is mandatory but not implemented.
+- **Historical Stage 5.1 note (2026-12-23; at that time Stage 5.2 had not started):** Stage 5.1 H1–H5 was infrastructure hardening only; `DurableLauncher`/`RecoveryService::begin_durable_launch` admission/launch API was not yet connected to production IPC/write/remote commands and Stage 5.2 had not started at that point. Stage 5.2 local writes and Stage 5.2.7 manual recovery resolution were implemented later (see below); remote commands remain unimplemented. Automatic orphan Job termination at startup remains **OPEN** (current startup policy: bounded inspection, confirmation only with sufficient evidence, otherwise blocked/Unknown; no automatic kill); manual resolution for ambiguous Push/Pull/AliveOutsideJob remains mandatory and unimplemented, while the separate explicit manual flow for failed trusted NotCreated Stage/Unstage/Commit entries is implemented in Stage 5.2.7.
 
 Stage 4.10 actual verification (2026-12-23):
 
@@ -122,7 +124,7 @@ A successful frontend build or `npm run tauri build` is not equivalent to verifi
 
 ## Stage 5.2 — Local Git write operation notes
 
-- IPC protocol version is `2`; frontend/backend must match the version handshake before using write commands.
+- At Stage 5.2, IPC protocol version was `2`; the current protocol version is `4` per Stage 5.4/5.4.1 below. Frontend/backend must match the version handshake before using write or history commands.
 - Implemented local writes: explicit-file Stage (tracked modified/deleted and explicitly selected untracked regular files), existing-HEAD Unstage, and staged-only Commit. Discard and Stage All are not available.
 - Local write timeout is 60 seconds via the existing `LocalWrite` profile; hooks and Git-config signing remain enabled. Commit message input is limited to 64 KiB and passed via stdin.
 - Write admission is exclusive per common Git directory; different repositories can proceed independently up to the existing global limit of 4 active operations. A blocked/uncertain repository must not be retried as if the result were unknown success; restart reads the recovery journal fail-closed.
@@ -131,8 +133,7 @@ A successful frontend build or `npm run tauri build` is not equivalent to verifi
 
 ## Recovery admission reconciliation and UI follow-up notes
 
-- Local write admission now reconciles stale blocked/uncertain/recovering projections only against the authoritative durable recovery journal before serving/starting writes; an existing genuine unresolved launch-failure entry still keeps the repository blocked (no auto-resolve/replay/retry, no fake confirmation, recovery UI/manual resolution not implemented).
-- The Git Operations UI includes a UI-only Select All next to the `Changed files / Изменённые файлы` header (partial/indeterminate aware, eligible files only, responsive wrap; never triggers Git writes), tabs render Changes → Git Operations → Settings → About, and Recovery messages are localized EN/RU without raw admission enum names. Automated checks are recorded in `PROGRESS.md`; real Windows/Tauri runtime and release smoke remain `UNVERIFIED` until separately run.
+- Local write admission now reconciles stale blocked/uncertain/recovering projections only against the authoritative durable recovery journal before serving/starting writes; at that follow-up point an existing genuine unresolved launch-failure entry still kept the repository blocked (no auto-resolve/replay/retry, no fake confirmation). Explicit manual recovery resolution was later added in Stage 5.2.7 below; full recovery UI/first-run state machine remain unimplemented. The Git Operations UI includes a UI-only Select All next to the `Changed files / Изменённые файлы` header (partial/indeterminate aware, eligible files only, responsive wrap; never triggers Git writes), tabs render Changes → Git Operations → Settings → About, and Recovery messages are localized EN/RU without raw admission enum names. Automated checks are recorded in `PROGRESS.md`; real Windows/Tauri runtime and release smoke remain `UNVERIFIED` until separately run.
 
 ## Recovery startup inspection & Select All header follow-up notes
 
@@ -143,3 +144,17 @@ A successful frontend build or `npm run tauri build` is not equivalent to verifi
 
 - Manual-only resolution flow supports only failed trusted `not_created`/`no_process_created` Stage/Unstage/Commit entries with complete exact baseline and canonical repository/worktree match; backend performs two bounded read-only snapshots, strict typed evidence validation, atomic Database Actor resolution and repository-scoped manual reservation. Startup remains auto-resolve-free; lock/mismatch/unsupported/legacy cases remain blocked.
 - IPC adds safe recovery issues to repository state, `git_resolve_manual_recovery` command (only path + recoveryId), safe reason codes and localized Git Operations inspect/action/status UI with no automatic invocation/retry. Existing protocol version remains 2; generated TS updated via ts-rs. Old unresolved entry remains blocked until explicit inspection succeeds; residual external TOCTOU and real Windows GUI/runtime/release smoke remain `UNVERIFIED`.
+
+## Stage 5.4 — History Read-Only Extensions release notes
+
+- IPC protocol is `4`; new bounded search/path fields on `git_start_history`, bounded commit body, `git_start_commit_diff` snapshot-scoped read-only diff and required nullable `commitDiffResult` are additive frontend/backend contract updates. Generated TS bindings are regenerated through ts-rs.
+- All History extensions remain read-only: no working tree/index mutation, patch apply, remote refs, graph mutating actions, auto retry or automatic recovery resolution. Commit diff uses first-parent/root semantics with fixed Git args and existing output/timeout/cancel limits. Discard remains deferred.
+- Automated checks are recorded in `PROGRESS.md`; real Tauri/WebView2 GUI runtime, Windows Job Object/crash/restart/signing/GCM/hooks, clean VM installer/upgrade/uninstall and WebView2 provisioning remain `UNVERIFIED`/`NOT VERIFIED`.
+
+## Stage 5.4.1 — Bugfix & Hardening release notes
+
+- **F-01:** successful empty `git log` for validated tips/path with no matches returns an empty snapshot/page; malformed/oversized non-empty output still fails strict parser/runner limits.
+- **F-02:** page requests strictly match stored filter and optional search/path presence/value (`None` never matches `Some`); mismatch returns `HISTORY_REQUEST_INVALID` without consuming the cursor.
+- **F-03:** explicit tests cover all `History*` public error mappings, categories, safe messages and absence of `INTERNAL_ERROR` collapse.
+- **F-04:** active status/contract/release/security documentation synchronized with Stage 5.4/5.4.1; historical Stage 5.2 `not started` notes marked historical; Stage 5 is not declared production-ready.
+- IPC protocol remains `4`; no new commands, operations, migrations, Recovery invariant changes, `single_instance.rs` changes or Discard implementation. Automated checks are recorded in `PROGRESS.md`; real Tauri/WebView2/clean-VM/Windows runtime validation and Stage 5 Final Closure remain `UNVERIFIED`/not performed.

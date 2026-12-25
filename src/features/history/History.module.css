@@ -124,6 +124,94 @@
   gap: var(--space-2);
 }
 
+.searchForm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.searchInput {
+  min-width: 150px;
+  max-width: 240px;
+  padding: 7px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+  font-size: 12px;
+}
+
+.clearButton {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.commitDiffSection {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+}
+
+.commitDiffHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.commitDiffFile {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-muted);
+}
+
+.commitDiffPath {
+  font-family: Consolas, 'Cascadia Mono', 'SFMono-Regular', monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.commitDiffHunk {
+  margin: 0;
+  padding: var(--space-2);
+  overflow-x: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  font-family: Consolas, 'Cascadia Mono', 'SFMono-Regular', monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.commitDiffLine {
+  display: block;
+}
+
+.commitDiffLine[data-kind='addition'] {
+  color: var(--color-success);
+}
+
+.commitDiffLine[data-kind='deletion'] {
+  color: var(--color-danger);
+}
+
+.commitDiffMeta {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
 .operationIndicator {
   display: inline-flex;
   align-items: center;
@@ -471,6 +559,14 @@
   padding-top: var(--space-2);
   border-top: 1px solid var(--color-border);
   color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.commitBody {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: inherit;
   font-size: 12px;
 }
 

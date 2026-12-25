@@ -695,8 +695,17 @@ pub trait GitHistoryPort: Send + Sync {
         repository_path: &'a Path,
         tips: &'a [CommitOid],
         max_count: usize,
+        path: Option<&'a RepoPath>,
         cancellation: CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<HistoryCommit>, ChangesError>>;
+
+    fn read_commit_diff<'a>(
+        &'a self,
+        repository_path: &'a Path,
+        parent: Option<&'a CommitOid>,
+        commit: &'a CommitOid,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<FileDiff>, ChangesError>>;
 }
 
 #[cfg(test)]
@@ -714,6 +723,35 @@ mod tests {
         let app_error = error.to_app_error("test.operation");
         assert_eq!(app_error.category, expected_category);
         assert_eq!(app_error.code, expected_code);
+        assert_eq!(app_error.retryable, expected_retryable);
+        assert!(app_error.details.is_none());
+        assert!(!app_error.message.contains("secret"));
+        assert!(!app_error.message.contains("C:\\Users"));
+        assert!(!app_error.message.contains("stderr"));
+    }
+
+    fn assert_history_mapping(
+        error: ChangesError,
+        expected_category: ErrorCategory,
+        expected_code: &str,
+        expected_message: &str,
+        expected_retryable: bool,
+    ) {
+        assert_ne!(
+            expected_code,
+            codes::INTERNAL_ERROR,
+            "history errors must not collapse into INTERNAL_ERROR"
+        );
+        assert_mapping(
+            error.clone(),
+            expected_category,
+            expected_code,
+            expected_retryable,
+        );
+        let app_error = error.to_app_error("test.history");
+        assert_eq!(app_error.message, expected_message);
+        assert_eq!(app_error.code, expected_code);
+        assert_eq!(app_error.category, expected_category);
         assert_eq!(app_error.retryable, expected_retryable);
         assert!(app_error.details.is_none());
         assert!(!app_error.message.contains("secret"));
@@ -922,6 +960,74 @@ mod tests {
             ChangesError::new(ChangesErrorKind::ResultTooLarge { limit: 16 }),
             ErrorCategory::Internal,
             codes::INTERNAL_ERROR,
+            false,
+        );
+        assert_history_mapping(
+            ChangesError::new(ChangesErrorKind::HistoryRequestInvalid {
+                reason: secret_reason.clone(),
+            }),
+            ErrorCategory::Validation,
+            codes::HISTORY_REQUEST_INVALID,
+            "The history request is invalid.",
+            false,
+        );
+        assert_history_mapping(
+            ChangesError::new(ChangesErrorKind::HistoryOutputTooLarge { limit: 1024 }),
+            ErrorCategory::Validation,
+            codes::GIT_OUTPUT_TOO_LARGE,
+            "The Git output exceeded the allowed size.",
+            false,
+        );
+        assert_history_mapping(
+            ChangesError::new(ChangesErrorKind::HistoryParse {
+                record_index: 7,
+                reason: secret_reason.clone(),
+            }),
+            ErrorCategory::Internal,
+            codes::GIT_OUTPUT_INVALID,
+            "The Git history output could not be read.",
+            false,
+        );
+        assert_history_mapping(
+            ChangesError::new(ChangesErrorKind::HistorySnapshotNotFound),
+            ErrorCategory::NotFound,
+            codes::HISTORY_SNAPSHOT_NOT_FOUND,
+            "The history snapshot is no longer available.",
+            false,
+        );
+        assert_history_mapping(
+            ChangesError::new(ChangesErrorKind::HistorySnapshotExpired),
+            ErrorCategory::Unavailable,
+            codes::HISTORY_SNAPSHOT_EXPIRED,
+            "The history snapshot expired. Reload history to continue.",
+            true,
+        );
+        assert_history_mapping(
+            ChangesError::new(ChangesErrorKind::HistoryCursorInvalid),
+            ErrorCategory::Validation,
+            codes::HISTORY_CURSOR_INVALID,
+            "The history page cursor is invalid.",
+            false,
+        );
+        assert_history_mapping(
+            ChangesError::new(ChangesErrorKind::HistorySnapshotStale),
+            ErrorCategory::Conflict,
+            codes::HISTORY_SNAPSHOT_STALE,
+            "Repository history changed while it was being loaded. Reload history.",
+            true,
+        );
+        assert_history_mapping(
+            ChangesError::new(ChangesErrorKind::HistoryRefNotFound),
+            ErrorCategory::NotFound,
+            codes::HISTORY_REF_NOT_FOUND,
+            "The selected local branch or tag was not found.",
+            false,
+        );
+        assert_history_mapping(
+            ChangesError::new(ChangesErrorKind::HistoryTooManyRefs { limit: 512 }),
+            ErrorCategory::Validation,
+            codes::HISTORY_TOO_MANY_REFS,
+            "The repository has too many local refs to display history.",
             false,
         );
         assert_mapping(

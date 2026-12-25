@@ -94,6 +94,7 @@ function succeededStatusFor(
     fileDiff: null,
     writeResult: null,
     historyResult: null,
+    commitDiffResult: null,
     error: null,
   };
 }
@@ -107,6 +108,7 @@ function succeededStatus(operationId: string): GetOperationResponse {
     fileDiff: null,
     writeResult: null,
     historyResult: null,
+    commitDiffResult: null,
     error: null,
   };
 }

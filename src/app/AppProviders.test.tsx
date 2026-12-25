@@ -25,7 +25,7 @@ const mockedListen = vi.mocked(listen);
 const appInfo: GetAppInfoResponse = {
   name: 'ezgitgui',
   version: '0.1.0',
-  ipcProtocolVersion: 3,
+  ipcProtocolVersion: 4,
   schemaVersion: 1,
 };
 
@@ -66,6 +66,7 @@ function setupBackend(initial: SettingsDto) {
           fileDiff: null,
           writeResult: null,
           historyResult: null,
+          commitDiffResult: null,
           error: null,
         };
       }

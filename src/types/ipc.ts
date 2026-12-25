@@ -5,6 +5,8 @@ import type { CancelOperationRequest } from './generated/CancelOperationRequest'
 import type { CancelOperationResponse } from './generated/CancelOperationResponse';
 import type { ChangedFileDto } from './generated/ChangedFileDto';
 import type { ChangeStatusDto } from './generated/ChangeStatusDto';
+import type { CommitDiffDto } from './generated/CommitDiffDto';
+import type { CommitDiffFileDto } from './generated/CommitDiffFileDto';
 import type { DiagnosticLevel } from './generated/DiagnosticLevel';
 import type { DiffHunkDto } from './generated/DiffHunkDto';
 import type { DiffLineDto } from './generated/DiffLineDto';
@@ -43,6 +45,7 @@ import type { ResolveManualRecoveryRequest } from './generated/ResolveManualReco
 import type { ResolveManualRecoveryResponse } from './generated/ResolveManualRecoveryResponse';
 import type { SettingsDto } from './generated/SettingsDto';
 import type { SettingsUpdatedEvent } from './generated/SettingsUpdatedEvent';
+import type { StartGitCommitDiffRequest } from './generated/StartGitCommitDiffRequest';
 import type { StartGitFileDiffRequest } from './generated/StartGitFileDiffRequest';
 import type { StartGitHistoryRequest } from './generated/StartGitHistoryRequest';
 import type { StartGitOperationResponse } from './generated/StartGitOperationResponse';
@@ -65,6 +68,8 @@ export type {
   CancelOperationResponse,
   ChangedFileDto,
   ChangeStatusDto,
+  CommitDiffDto,
+  CommitDiffFileDto,
   DiagnosticLevel,
   DiffHunkDto,
   DiffLineDto,
@@ -103,6 +108,7 @@ export type {
   ResolveManualRecoveryResponse,
   SettingsDto,
   SettingsUpdatedEvent,
+  StartGitCommitDiffRequest,
   StartGitFileDiffRequest,
   StartGitHistoryRequest,
   StartGitOperationResponse,
@@ -460,7 +466,34 @@ export function isHistoryCommitDto(
     typeof value.committerName === 'string' &&
     typeof value.committerEmail === 'string' &&
     typeof value.committerTimestamp === 'number' &&
-    typeof value.subject === 'string'
+    typeof value.subject === 'string' &&
+    typeof value.body === 'string'
+  );
+}
+
+export function isCommitDiffFileDto(
+  value: unknown,
+): value is CommitDiffFileDto {
+  return (
+    isRecord(value) &&
+    typeof value.path === 'string' &&
+    (value.oldPath === null || typeof value.oldPath === 'string') &&
+    typeof value.isBinary === 'boolean' &&
+    typeof value.modeChanged === 'boolean' &&
+    Array.isArray(value.hunks) &&
+    value.hunks.every(isDiffHunkDto) &&
+    isDiffStatsDto(value.stats)
+  );
+}
+
+export function isCommitDiffDto(value: unknown): value is CommitDiffDto {
+  return (
+    isRecord(value) &&
+    typeof value.snapshotId === 'string' &&
+    typeof value.commitOid === 'string' &&
+    (value.parentOid === null || typeof value.parentOid === 'string') &&
+    Array.isArray(value.files) &&
+    value.files.every(isCommitDiffFileDto)
   );
 }
 
@@ -512,6 +545,8 @@ export function isGetOperationResponse(
     (value.writeResult === null ||
       isWriteOperationResultDto(value.writeResult)) &&
     (value.historyResult === null || isHistoryPageDto(value.historyResult)) &&
+    (value.commitDiffResult === null ||
+      isCommitDiffDto(value.commitDiffResult)) &&
     (value.error === null || isAppError(value.error))
   );
 }

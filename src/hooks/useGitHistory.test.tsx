@@ -58,6 +58,7 @@ function commit(
     committerEmail: 'bob@example.com',
     committerTimestamp: 1700001000 + value,
     subject,
+    body: '',
     ...overrides,
   };
 }
@@ -104,6 +105,7 @@ function running(operationId: string, sequence = 1): GetOperationResponse {
     fileDiff: null,
     writeResult: null,
     historyResult: null,
+    commitDiffResult: null,
     error: null,
   };
 }
@@ -121,6 +123,7 @@ function succeeded(
     fileDiff: null,
     writeResult: null,
     historyResult: result,
+    commitDiffResult: null,
     error: null,
   };
 }
@@ -138,6 +141,7 @@ function failed(
     fileDiff: null,
     writeResult: null,
     historyResult: null,
+    commitDiffResult: null,
     error,
   };
 }
@@ -155,6 +159,7 @@ function cancelled(
     fileDiff: null,
     writeResult: null,
     historyResult: null,
+    commitDiffResult: null,
     error,
   };
 }
@@ -458,6 +463,7 @@ describe('useGitHistory terminal event reconciliation', () => {
     await resolveGet(1, {
       ...succeeded('1', page()),
       historyResult: null,
+    commitDiffResult: null,
     });
     await waitFor(() =>
       expect(result.current.initialError?.code).toBe('INTERNAL_ERROR'),
@@ -516,6 +522,8 @@ describe('useGitHistory pagination and snapshot safety', () => {
       pageSize: null,
       snapshotId: SNAPSHOT_A,
       cursor: CURSOR,
+      search: null,
+      path: null,
     });
     await waitForPendingGets(3);
     await resolveGet(2, running('2'));
@@ -607,6 +615,8 @@ describe('useGitHistory pagination and snapshot safety', () => {
         pageSize: null,
         snapshotId: null,
         cursor: null,
+        search: null,
+        path: null,
       });
     },
   );

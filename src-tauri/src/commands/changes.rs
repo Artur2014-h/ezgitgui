@@ -12,7 +12,7 @@ use crate::application::operations::{
     CancelOperationResult, OperationId, OperationRegistry, OperationResult, OperationSnapshot,
     OperationState, StartedOperation,
 };
-use crate::commands::history::HistoryPageDto;
+use crate::commands::history::{CommitDiffDto, HistoryPageDto};
 use crate::commands::local_write::WriteOperationResultDto;
 use crate::commands::log_command_result;
 use crate::domain::changes::{
@@ -322,29 +322,39 @@ pub struct GetOperationResponse {
     pub file_diff: Option<GitFileDiffDto>,
     pub write_result: Option<WriteOperationResultDto>,
     pub history_result: Option<HistoryPageDto>,
+    pub commit_diff_result: Option<CommitDiffDto>,
     pub error: Option<AppError>,
 }
 
 impl From<OperationSnapshot> for GetOperationResponse {
     fn from(value: OperationSnapshot) -> Self {
-        let (status, file_diff, write_result, history_result) = match value.result() {
-            Some(OperationResult::Status(files)) => {
-                (Some(GitStatusDto::from(files.as_slice())), None, None, None)
-            }
-            Some(OperationResult::FileDiff(diff)) => {
-                (None, Some(GitFileDiffDto::from(diff)), None, None)
-            }
-            Some(OperationResult::Write(result)) => (
-                None,
-                None,
-                Some(WriteOperationResultDto::from(result.clone())),
-                None,
-            ),
-            Some(OperationResult::History(page)) => {
-                (None, None, None, Some(HistoryPageDto::from(page)))
-            }
-            None => (None, None, None, None),
-        };
+        let (status, file_diff, write_result, history_result, commit_diff_result) =
+            match value.result() {
+                Some(OperationResult::Status(files)) => (
+                    Some(GitStatusDto::from(files.as_slice())),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Some(OperationResult::FileDiff(diff)) => {
+                    (None, Some(GitFileDiffDto::from(diff)), None, None, None)
+                }
+                Some(OperationResult::Write(result)) => (
+                    None,
+                    None,
+                    Some(WriteOperationResultDto::from(result.clone())),
+                    None,
+                    None,
+                ),
+                Some(OperationResult::History(page)) => {
+                    (None, None, None, Some(HistoryPageDto::from(page)), None)
+                }
+                Some(OperationResult::CommitDiff(diff)) => {
+                    (None, None, None, None, Some(CommitDiffDto::from(diff)))
+                }
+                None => (None, None, None, None, None),
+            };
         Self {
             operation_id: value.id().into(),
             state: value.state().into(),
@@ -353,6 +363,7 @@ impl From<OperationSnapshot> for GetOperationResponse {
             file_diff,
             write_result,
             history_result,
+            commit_diff_result,
             error: value
                 .error()
                 .map(|error| error.to_app_error("git.get_operation")),

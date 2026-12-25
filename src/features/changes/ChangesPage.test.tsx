@@ -133,6 +133,7 @@ function succeededStatus(
     fileDiff: null,
     writeResult: null,
     historyResult: null,
+    commitDiffResult: null,
     error: null,
   };
 }
@@ -149,6 +150,7 @@ function succeededDiff(
     fileDiff: diff,
     writeResult: null,
     historyResult: null,
+    commitDiffResult: null,
     error: null,
   };
 }
@@ -228,6 +230,7 @@ function runningOperation(operationId: OperationIdDto): GetOperationResponse {
     fileDiff: null,
     writeResult: null,
     historyResult: null,
+    commitDiffResult: null,
     error: null,
   };
 }
@@ -395,6 +398,7 @@ describe('ChangesPage', () => {
         fileDiff: null,
         writeResult: null,
         historyResult: null,
+    commitDiffResult: null,
         error: {
           category: 'Internal',
           code: 'GIT_EXECUTION_FAILED',
@@ -416,6 +420,7 @@ describe('ChangesPage', () => {
           fileDiff: null,
           writeResult: null,
           historyResult: null,
+    commitDiffResult: null,
           error: {
             category: 'Internal',
             code: 'GIT_OUTPUT_INVALID',
@@ -445,6 +450,7 @@ describe('ChangesPage', () => {
       fileDiff: null,
       writeResult: null,
       historyResult: null,
+    commitDiffResult: null,
       error: null,
     };
     mockedStartStatus.mockResolvedValue({ operationId: '1', state: 'running' });
@@ -458,6 +464,7 @@ describe('ChangesPage', () => {
         fileDiff: null,
         writeResult: null,
         historyResult: null,
+    commitDiffResult: null,
         error: {
           category: 'Unavailable',
           code: 'GIT_CANCELLED',
@@ -496,6 +503,7 @@ describe('ChangesPage', () => {
         fileDiff: null,
         writeResult: null,
         historyResult: null,
+    commitDiffResult: null,
         error: null,
       })
       .mockResolvedValueOnce(succeededStatus('1', files));
@@ -1031,6 +1039,7 @@ describe('ChangesPage', () => {
           fileDiff: null,
           writeResult: null,
           historyResult: null,
+    commitDiffResult: null,
           error: {
             category: 'Validation',
             code: 'GIT_REPOSITORY_INVALID',
@@ -1116,6 +1125,7 @@ describe('ChangesPage', () => {
         fileDiff: null,
         writeResult: null,
         historyResult: null,
+    commitDiffResult: null,
         error: {
           category: 'Validation',
           code: 'GIT_REPOSITORY_INVALID',

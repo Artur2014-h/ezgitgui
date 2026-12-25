@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react';
+
 import { useI18n } from '../../i18n';
 import type { HistoryCommitDto, HistoryRefDto } from '../../types/ipc';
 import {
@@ -11,10 +13,17 @@ export interface CommitDetailsProps {
   commit: HistoryCommitDto | null;
   refs: HistoryRefDto[];
   headOid: string | null;
+  children?: ReactNode;
 }
 
-export function CommitDetails({ commit, refs, headOid }: CommitDetailsProps) {
+export function CommitDetails({
+  commit,
+  refs,
+  headOid,
+  children,
+}: CommitDetailsProps) {
   const { t, locale } = useI18n();
+  const commitRefs = commit ? refsForCommit(refs, commit.oid) : [];
 
   return (
     <aside
@@ -59,6 +68,14 @@ export function CommitDetails({ commit, refs, headOid }: CommitDetailsProps) {
             </dd>
             <dt>{t('history.details.subject')}</dt>
             <dd>{commit.subject || '—'}</dd>
+            {commit.body ? (
+              <>
+                <dt>{t('history.details.body')}</dt>
+                <dd>
+                  <pre className={styles.commitBody}>{commit.body}</pre>
+                </dd>
+              </>
+            ) : null}
             <dt>{t('history.details.author')}</dt>
             <dd>
               {commit.authorName || '—'}
@@ -79,34 +96,34 @@ export function CommitDetails({ commit, refs, headOid }: CommitDetailsProps) {
             </dd>
             <dt>{t('history.details.refs')}</dt>
             <dd>
-              {refsForCommit(refs, commit.oid).length === 0 ? (
-                t('history.details.noRefs')
-              ) : (
-                <span className={styles.detailsRefs}>
-                  {commit.oid === headOid ? (
-                    <span className={styles.headBadge}>
-                      {t('history.headMarker')}
-                    </span>
-                  ) : null}
-                  {refsForCommit(refs, commit.oid).map((ref) => (
-                    <span
-                      key={ref.fullName}
-                      className={styles.refBadge}
-                      data-kind={ref.kind}
-                    >
-                      {ref.kind === 'branch'
-                        ? t('history.refKind.branch')
-                        : t('history.refKind.tag')}
-                      : {ref.shortName}
-                    </span>
-                  ))}
-                </span>
-              )}
+              <span className={styles.detailsRefs}>
+                {commit.oid === headOid ? (
+                  <span className={styles.headBadge}>
+                    {t('history.headMarker')}
+                  </span>
+                ) : null}
+                {commitRefs.map((ref) => (
+                  <span
+                    key={ref.fullName}
+                    className={styles.refBadge}
+                    data-kind={ref.kind}
+                  >
+                    {ref.kind === 'branch'
+                      ? t('history.refKind.branch')
+                      : t('history.refKind.tag')}
+                    : {ref.shortName}
+                  </span>
+                ))}
+                {commitRefs.length === 0 ? (
+                  <span>{t('history.details.noRefs')}</span>
+                ) : null}
+              </span>
             </dd>
           </dl>
           <p className={styles.detailsNote}>
             {t('history.details.metadataOnly')}
           </p>
+          {children}
         </div>
       )}
     </aside>

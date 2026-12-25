@@ -153,13 +153,13 @@ Manual recovery reason/error codes are safe localized strings; commands never re
 | `RECOVERY_INSPECTION_IN_PROGRESS` | Conflict / stillBlocked reason | Another manual or normal repository reservation is active |
 | `RECOVERY_RESOLUTION_UNCERTAIN` | uncertain reason / `Unavailable` | DB timeout/lost ACK or refresh failure; fail-closed, no automatic retry or success claim |
 
-## Stage 5.3 — Read-Only Commit Graph & History Foundation (IPC protocol version 3)
+## Stage 5.3 — Read-Only Commit Graph & History Foundation (historical IPC protocol version 3 contract; extended by Stage 5.4/5.4.1)
 
 History uses the unified `AppError` envelope; responses contain only safe stable codes/messages, never stderr, argv, absolute paths, raw log output or environment data.
 
 | Code | Category | Meaning |
 |---|---|---|
-| `HISTORY_REQUEST_INVALID` | Validation | Invalid history filter/name combination, page size, or request shape (e.g. snapshotId/cursor not paired) |
+| `HISTORY_REQUEST_INVALID` | Validation | Invalid history filter/name combination, page size, request shape (e.g. snapshotId/cursor not paired), or page request snapshot context mismatch (filter/search/path presence or value) |
 | `HISTORY_CURSOR_INVALID` | Validation | Malformed, already-consumed, mismatched or out-of-bounds page cursor |
 | `HISTORY_SNAPSHOT_NOT_FOUND` | NotFound | Snapshot unknown or evicted by LRU/cleanup; reload history |
 | `HISTORY_SNAPSHOT_EXPIRED` | Unavailable (retryable) | Snapshot idle TTL (5 min) elapsed; reload history |
@@ -168,6 +168,13 @@ History uses the unified `AppError` envelope; responses contain only safe stable
 | `HISTORY_TOO_MANY_REFS` | Validation | Repository has more than 512 local refs |
 | `GIT_OUTPUT_TOO_LARGE` | Validation | History stdout exceeded 2 MiB read-only runner limit |
 
-- Malformed/oversized history, refs, or `git log` output, duplicate commit OIDs, invalid timestamps/OIDs and empty log output for validated tips map to `GIT_OUTPUT_INVALID` (`Internal`); Git non-zero/spawn/read failures map to `GIT_EXECUTION_FAILED`, timeout/cancellation to `GIT_TIMEOUT`/`GIT_CANCELLED` as for other read-only Git operations.
+- Non-empty malformed/oversized history, refs, or `git log` output, duplicate commit OIDs, invalid timestamps/OIDs and metadata limit violations map to `GIT_OUTPUT_INVALID` (`Internal`) / `GIT_OUTPUT_TOO_LARGE` as appropriate. A successful empty `git log` result for validated tips (including a valid `RepoPath` with no matching commits) is valid and returns an empty snapshot/page, never `GIT_OUTPUT_INVALID`; a valid empty repository is handled before log. Git non-zero/spawn/read failures map to `GIT_EXECUTION_FAILED`, timeout/cancellation to `GIT_TIMEOUT`/`GIT_CANCELLED` as for other read-only Git operations.
 - History operations share `OperationRegistry`: `TOO_MANY_OPERATIONS`, `OPERATION_NOT_FOUND`, `OPERATION_ALREADY_FINISHED` retain their existing semantics.
 - No OIDs, revisions, raw ref names, offsets, format strings, argv or environment variables are accepted from the frontend.
+
+## Stage 5.4 / 5.4.1 — History Read-Only Extensions & Hardening
+
+No new public history error codes were introduced by Stage 5.4 or Stage 5.4.1; the mapping table above remains authoritative.
+
+- Page requests with an omitted/different filter, or mismatched `search`/`path` presence or value, return `HISTORY_REQUEST_INVALID` before consuming the single-use cursor. A valid path with no matching commits returns an empty page rather than any parse error.
+- Stage 5.4.1 explicitly tests all `History*` mappings for exact code/category/message/retryable, safe details and absence of accidental `INTERNAL_ERROR` collapse; IPC protocol remains `4`.

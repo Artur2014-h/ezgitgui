@@ -145,6 +145,7 @@ pub fn run_inner() -> u8 {
             crate::commands::changes::git_get_operation,
             crate::commands::changes::git_cancel_operation,
             crate::commands::history::git_start_history,
+            crate::commands::history::git_start_commit_diff,
             crate::commands::local_write::git_preflight_write,
             crate::commands::local_write::git_get_repository_state,
             crate::commands::local_write::git_resolve_manual_recovery,

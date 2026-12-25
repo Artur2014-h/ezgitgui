@@ -17,8 +17,9 @@ mod tests {
     };
     use crate::commands::events::{GitOperationUpdatedEvent, SettingsUpdatedEvent};
     use crate::commands::history::{
-        HistoryCommitDto, HistoryFilterDto, HistoryFilterKindDto, HistoryPageDto, HistoryRefDto,
-        HistoryRefKindDto, StartGitHistoryRequest,
+        CommitDiffDto, CommitDiffFileDto, HistoryCommitDto, HistoryFilterDto, HistoryFilterKindDto,
+        HistoryPageDto, HistoryRefDto, HistoryRefKindDto, StartGitCommitDiffRequest,
+        StartGitHistoryRequest,
     };
     use crate::commands::local_write::{
         AdmissionStateDto, GetRepositoryStateRequest, PreflightWriteRequest,
@@ -121,5 +122,8 @@ mod tests {
         assert_generated!(HistoryCommitDto, "HistoryCommitDto.ts");
         assert_generated!(HistoryPageDto, "HistoryPageDto.ts");
         assert_generated!(StartGitHistoryRequest, "StartGitHistoryRequest.ts");
+        assert_generated!(CommitDiffFileDto, "CommitDiffFileDto.ts");
+        assert_generated!(CommitDiffDto, "CommitDiffDto.ts");
+        assert_generated!(StartGitCommitDiffRequest, "StartGitCommitDiffRequest.ts");
     }
 }

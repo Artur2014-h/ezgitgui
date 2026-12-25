@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../services/ipc/historyService', () => ({
   startGitHistory: vi.fn(),
+  startGitCommitDiff: vi.fn(),
 }));
 vi.mock('../../services/ipc/changesService', () => ({
   getGitOperation: vi.fn(),
@@ -20,6 +21,7 @@ vi.mock('../../services/ipc/diagnosticsService', () => ({
 import { cancelGitOperation, getGitOperation } from '../../services/ipc/changesService';
 import { subscribeGitOperationUpdated } from '../../services/events/gitOperationEvents';
 import {
+  startGitCommitDiff,
   startGitHistory,
   type StartGitHistoryInput,
 } from '../../services/ipc/historyService';
@@ -37,6 +39,7 @@ import type {
 import { HistoryPage } from './HistoryPage';
 
 const mockedStart = vi.mocked(startGitHistory);
+const mockedStartDiff = vi.mocked(startGitCommitDiff);
 const mockedGetOperation = vi.mocked(getGitOperation);
 const mockedCancel = vi.mocked(cancelGitOperation);
 const mockedSubscribe = vi.mocked(subscribeGitOperationUpdated);
@@ -59,6 +62,7 @@ function commit(
     committerEmail: 'bob@example.com',
     committerTimestamp: 1700001000 + value,
     subject,
+    body: '',
     ...overrides,
   };
 }
@@ -127,6 +131,7 @@ function installBackend(
         fileDiff: null,
         writeResult: null,
         historyResult: null,
+        commitDiffResult: null,
         error: outcome.error,
       });
     } else {
@@ -142,6 +147,7 @@ function installBackend(
         fileDiff: null,
         writeResult: null,
         historyResult: responsePage,
+        commitDiffResult: null,
         error: null,
       });
     }
@@ -188,6 +194,10 @@ describe('HistoryPage', () => {
     resetUiStore();
     useAppStore.setState({ activeRepositoryPath: 'C:/repo' });
     mockedStart.mockReset();
+    mockedStartDiff.mockReset();
+    mockedStartDiff.mockImplementation(
+      () => new Promise(() => undefined),
+    );
     mockedGetOperation.mockReset();
     mockedCancel.mockReset();
     mockedSubscribe.mockReset();
@@ -220,6 +230,8 @@ describe('HistoryPage', () => {
         pageSize: null,
         snapshotId: null,
         cursor: null,
+        search: null,
+        path: null,
       },
     ]);
 
@@ -253,6 +265,110 @@ describe('HistoryPage', () => {
     expect(within(details).getByText('Branch: main')).toBeVisible();
   });
 
+  it('renders commit body and bounded read-only commit diff for the selected commit', async () => {
+    const backend = installBackend(() =>
+      page({
+        commits: [
+          {
+            ...c3,
+            body: 'Detailed body line',
+          },
+          c2,
+          c1,
+        ],
+      }),
+    );
+    const diffResponse: GetOperationResponse = {
+      operationId: '900',
+      state: 'succeeded',
+      sequence: 2,
+      status: null,
+      fileDiff: null,
+      writeResult: null,
+      historyResult: null,
+      commitDiffResult: {
+        snapshotId,
+        commitOid: c3.oid,
+        parentOid: c2.oid,
+        files: [
+          {
+            path: 'src/a.txt',
+            oldPath: null,
+            isBinary: false,
+            modeChanged: false,
+            hunks: [
+              {
+                oldStart: 0,
+                oldLines: 0,
+                newStart: 1,
+                newLines: 1,
+                header: '@@ -0,0 +1 @@',
+                lines: [
+                  {
+                    kind: 'addition',
+                    oldLine: null,
+                    newLine: 1,
+                    content: 'hello',
+                    noNewline: false,
+                  },
+                ],
+              },
+            ],
+            stats: { additions: 1, deletions: 0 },
+          },
+        ],
+      },
+      error: null,
+    };
+    backend.responses.set('900', diffResponse);
+    mockedStartDiff.mockResolvedValue({ operationId: '900', state: 'running' });
+    const user = userEvent.setup();
+    renderWithQuery(<HistoryPage />);
+    await screen.findByText('Merge feature');
+
+    await user.click(historyPageForRow('Merge feature'));
+    expect(mockedStartDiff).toHaveBeenCalledWith({
+      repositoryPath: 'C:/repo',
+      snapshotId,
+      commitOid: c3.oid,
+    });
+    expect(await screen.findByText('Detailed body line')).toBeVisible();
+    expect(await screen.findByText('Commit diff')).toBeVisible();
+    expect(await screen.findByText('src/a.txt')).toBeVisible();
+    expect(await screen.findByText(/\+hello/)).toBeVisible();
+  });
+
+  it('submits bounded search and path filters through the typed history request', async () => {
+    const backend = installBackend(() => page());
+    const user = userEvent.setup();
+    renderWithQuery(<HistoryPage />);
+    await screen.findByText('Merge feature');
+
+    await user.type(screen.getByLabelText('Search history'), 'merge');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+    await waitFor(() => expect(backend.calls).toHaveLength(2));
+    expect(backend.calls[1]).toMatchObject({
+      repositoryPath: 'C:/repo',
+      search: 'merge',
+      path: null,
+      snapshotId: null,
+      cursor: null,
+    });
+    await screen.findByText('Merge feature');
+
+    await user.type(screen.getByLabelText('History path'), 'src/a.txt');
+    await user.click(screen.getByRole('button', { name: 'Filter path' }));
+    await waitFor(() => expect(backend.calls).toHaveLength(3));
+    expect(backend.calls[2]).toMatchObject({
+      repositoryPath: 'C:/repo',
+      search: 'merge',
+      path: 'src/a.txt',
+      snapshotId: null,
+      cursor: null,
+    });
+    await screen.findByText('Merge feature');
+  });
+
   it('switches between HEAD, all local refs, branch and tag filters without passing revisions for commits', async () => {
     const backend = installBackend((input) => page({ filter: input.filter ?? page().filter }));
     const user = userEvent.setup();
@@ -267,6 +383,8 @@ describe('HistoryPage', () => {
       pageSize: null,
       snapshotId: null,
       cursor: null,
+      search: null,
+      path: null,
     });
     await screen.findByText('Merge feature');
 
@@ -276,6 +394,8 @@ describe('HistoryPage', () => {
       filter: { kind: 'branch', name: 'feature' },
       snapshotId: null,
       cursor: null,
+      search: null,
+      path: null,
     });
     const branchSelect = await screen.findByLabelText('Local branch');
     expect(branchSelect).toHaveValue('feature');
@@ -316,6 +436,8 @@ describe('HistoryPage', () => {
       pageSize: null,
       snapshotId,
       cursor,
+      search: null,
+      path: null,
     });
     expect(screen.getAllByTestId('history-commit-row')).toHaveLength(3);
     expect(screen.getByText('3 loaded')).toBeVisible();
@@ -381,6 +503,8 @@ describe('HistoryPage', () => {
       pageSize: null,
       snapshotId: null,
       cursor: null,
+      search: null,
+      path: null,
     });
   });
 
@@ -427,6 +551,8 @@ describe('HistoryPage', () => {
       pageSize: null,
       snapshotId: null,
       cursor: null,
+      search: null,
+      path: null,
     });
     await screen.findByText('Add history UI');
     expect(
@@ -493,6 +619,7 @@ describe('HistoryPage', () => {
       fileDiff: null,
       writeResult: null,
       historyResult: null,
+      commitDiffResult: null,
       error: null,
     });
     mockedCancel.mockResolvedValue({
@@ -539,6 +666,7 @@ describe('HistoryPage', () => {
         fileDiff: null,
         writeResult: null,
         historyResult: null,
+        commitDiffResult: null,
         error: null,
       })
       .mockReturnValueOnce(reconcileGet.promise);
@@ -581,6 +709,7 @@ describe('HistoryPage', () => {
         fileDiff: null,
         writeResult: null,
         historyResult: page(),
+        commitDiffResult: null,
         error: null,
       });
       await reconcileGet.promise;

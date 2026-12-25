@@ -6,14 +6,17 @@ use ts_rs::TS;
 
 use crate::app::state::AppState;
 use crate::application::git_ports::ChangesError;
-use crate::application::history::HistoryRequest;
+use crate::application::history::{CommitDiffRequest, HistoryCommitDiff, HistoryRequest};
 use crate::application::operations::OperationRegistry;
-use crate::commands::changes::{parse_repository_path, StartGitOperationResponse};
+use crate::commands::changes::{
+    parse_repository_path, DiffHunkDto, DiffStatsDto, StartGitOperationResponse,
+};
 use crate::commands::log_command_result;
+use crate::domain::changes::RepoPath;
 use crate::domain::history::{
-    validate_page_size, HistoryCommit, HistoryCursor, HistoryFilter, HistoryFilterKind,
-    HistoryModelError, HistoryPage, HistorySnapshotId, LocalRefKind, LocalRefsSnapshot,
-    DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,
+    validate_page_size, CommitOid, HistoryCommit, HistoryCursor, HistoryFilter, HistoryFilterKind,
+    HistoryModelError, HistoryPage, HistorySearchQuery, HistorySnapshotId, LocalRefKind,
+    LocalRefsSnapshot, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,
 };
 use crate::errors::AppError;
 
@@ -93,6 +96,7 @@ pub struct HistoryCommitDto {
     #[ts(type = "number")]
     pub committer_timestamp: i64,
     pub subject: String,
+    pub body: String,
 }
 
 impl From<&HistoryCommit> for HistoryCommitDto {
@@ -111,6 +115,7 @@ impl From<&HistoryCommit> for HistoryCommitDto {
             committer_email: value.committer_email().to_owned(),
             committer_timestamp: value.committer_timestamp(),
             subject: value.subject().to_owned(),
+            body: value.body().to_owned(),
         }
     }
 }
@@ -168,6 +173,52 @@ impl From<&HistoryPage> for HistoryPageDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/types/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDiffFileDto {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub is_binary: bool,
+    pub mode_changed: bool,
+    pub hunks: Vec<DiffHunkDto>,
+    pub stats: DiffStatsDto,
+}
+
+impl From<&crate::domain::changes::FileDiff> for CommitDiffFileDto {
+    fn from(value: &crate::domain::changes::FileDiff) -> Self {
+        Self {
+            path: value.path().as_str().to_owned(),
+            old_path: value.old_path().map(|path| path.as_str().to_owned()),
+            is_binary: value.is_binary(),
+            mode_changed: value.mode_changed(),
+            hunks: value.hunks().iter().map(DiffHunkDto::from).collect(),
+            stats: value.stats().into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/types/generated/")]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDiffDto {
+    pub snapshot_id: String,
+    pub commit_oid: String,
+    pub parent_oid: Option<String>,
+    pub files: Vec<CommitDiffFileDto>,
+}
+
+impl From<&HistoryCommitDiff> for CommitDiffDto {
+    fn from(value: &HistoryCommitDiff) -> Self {
+        Self {
+            snapshot_id: value.snapshot_id().as_str().to_owned(),
+            commit_oid: value.commit_oid().as_str().to_owned(),
+            parent_oid: value.parent_oid().map(|oid| oid.as_str().to_owned()),
+            files: value.files().iter().map(CommitDiffFileDto::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/types/generated/")]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartGitHistoryRequest {
     pub repository_path: String,
@@ -179,6 +230,19 @@ pub struct StartGitHistoryRequest {
     pub snapshot_id: Option<String>,
     #[serde(default)]
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/types/generated/")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartGitCommitDiffRequest {
+    pub repository_path: String,
+    pub snapshot_id: String,
+    pub commit_oid: String,
 }
 
 fn history_request_error(operation: &'static str, reason: impl Into<String>) -> AppError {
@@ -237,12 +301,43 @@ fn parse_page_size(page_size: Option<u32>, operation: &'static str) -> Result<us
     })
 }
 
+fn parse_search(
+    value: Option<String>,
+    operation: &'static str,
+) -> Result<Option<HistorySearchQuery>, AppError> {
+    match value {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => HistorySearchQuery::parse(&raw)
+            .map(Some)
+            .map_err(|error| history_request_error(operation, error.to_string())),
+    }
+}
+
+fn parse_history_path(
+    value: Option<String>,
+    operation: &'static str,
+) -> Result<Option<RepoPath>, AppError> {
+    match value {
+        None => Ok(None),
+        Some(raw) if raw.is_empty() => Err(history_request_error(
+            operation,
+            "history path must not be empty",
+        )),
+        Some(raw) => RepoPath::parse(&raw)
+            .map(Some)
+            .map_err(|_| history_request_error(operation, "history path is invalid")),
+    }
+}
+
 pub fn parse_history_request(
     request: StartGitHistoryRequest,
     operation: &'static str,
 ) -> Result<HistoryRequest, AppError> {
     let repository_path = parse_repository_path(request.repository_path, operation)?;
     let page_size = parse_page_size(request.page_size, operation)?;
+    let search = parse_search(request.search, operation)?;
+    let path = parse_history_path(request.path, operation)?;
     match (request.snapshot_id, request.cursor) {
         (None, None) => {
             let filter = match request.filter {
@@ -253,6 +348,8 @@ pub fn parse_history_request(
                 repository_path,
                 filter,
                 page_size,
+                search,
+                path,
             })
         }
         (Some(snapshot_raw), Some(cursor_raw)) => {
@@ -274,6 +371,8 @@ pub fn parse_history_request(
                 page_size,
                 snapshot_id,
                 cursor,
+                search,
+                path,
             })
         }
         _ => Err(ChangesError::history_request_invalid(
@@ -281,6 +380,22 @@ pub fn parse_history_request(
         )
         .to_app_error(operation)),
     }
+}
+
+pub fn parse_commit_diff_request(
+    request: StartGitCommitDiffRequest,
+    operation: &'static str,
+) -> Result<CommitDiffRequest, AppError> {
+    let repository_path = parse_repository_path(request.repository_path, operation)?;
+    let snapshot_id = HistorySnapshotId::parse(&request.snapshot_id)
+        .map_err(|_| history_request_error(operation, "history snapshot id is invalid"))?;
+    let commit_oid = CommitOid::parse(&request.commit_oid)
+        .map_err(|_| history_request_error(operation, "commit object id is invalid"))?;
+    Ok(CommitDiffRequest::new(
+        repository_path,
+        snapshot_id,
+        commit_oid,
+    ))
 }
 
 pub fn execute_start_history(
@@ -294,6 +409,17 @@ pub fn execute_start_history(
         .map_err(|error| error.to_app_error("git.start_history"))
 }
 
+pub fn execute_start_commit_diff(
+    registry: &std::sync::Arc<OperationRegistry>,
+    request: StartGitCommitDiffRequest,
+) -> Result<StartGitOperationResponse, AppError> {
+    let parsed = parse_commit_diff_request(request, "git.start_commit_diff")?;
+    registry
+        .start_commit_diff(parsed)
+        .map(StartGitOperationResponse::from)
+        .map_err(|error| error.to_app_error("git.start_commit_diff"))
+}
+
 #[tauri::command]
 pub async fn git_start_history(
     state: State<'_, AppState>,
@@ -303,6 +429,18 @@ pub async fn git_start_history(
     let started = Instant::now();
     let result = execute_start_history(&state.operations, request);
     log_command_result("git_start_history", &request_id, started, &result);
+    result
+}
+
+#[tauri::command]
+pub async fn git_start_commit_diff(
+    state: State<'_, AppState>,
+    request: StartGitCommitDiffRequest,
+) -> Result<StartGitOperationResponse, AppError> {
+    let request_id = crate::logging::new_request_id();
+    let started = Instant::now();
+    let result = execute_start_commit_diff(&state.operations, request);
+    log_command_result("git_start_commit_diff", &request_id, started, &result);
     result
 }
 
@@ -368,6 +506,7 @@ mod tests {
             _repository_path: &'a Path,
             _tips: &'a [CommitOid],
             _max_count: usize,
+            _path: Option<&'a RepoPath>,
             _cancellation: CancellationToken,
         ) -> BoxFuture<'a, Result<Vec<HistoryCommit>, ChangesError>> {
             let commit = HistoryCommit::new(
@@ -383,6 +522,16 @@ mod tests {
             )
             .expect("commit");
             Box::pin(async move { Ok(vec![commit]) })
+        }
+
+        fn read_commit_diff<'a>(
+            &'a self,
+            _repository_path: &'a Path,
+            _parent: Option<&'a CommitOid>,
+            _commit: &'a CommitOid,
+            _cancellation: CancellationToken,
+        ) -> BoxFuture<'a, Result<Vec<FileDiff>, ChangesError>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 
@@ -418,6 +567,8 @@ mod tests {
             page_size: None,
             snapshot_id: None,
             cursor: None,
+            search: None,
+            path: None,
         }
     }
 
@@ -597,6 +748,6 @@ mod tests {
         )
         .expect_err("empty repo");
         assert_eq!(missing_code.code, codes::GIT_REPOSITORY_INVALID);
-        assert_eq!(crate::application::app_info::IPC_PROTOCOL_VERSION, 3);
+        assert_eq!(crate::application::app_info::IPC_PROTOCOL_VERSION, 4);
     }
 }
